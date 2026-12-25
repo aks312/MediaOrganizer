@@ -1,7 +1,8 @@
-"""Background QRunnable workers, pause/cancel orchestration, log bridge, and thumbnail loader."""
+"""Background QRunnable workers (autoDelete=False, GC-safe), LRU thumbnail cache, and log bridge."""
 
 from __future__ import annotations
 
+import contextlib
 import threading
 import traceback
 from collections import OrderedDict
@@ -14,7 +15,12 @@ from PySide6.QtGui import QImage
 
 from src.core.logging_config import CallbackLogHandler, get_logger
 from src.core.paths import to_extended_path
-from src.core.threading_utils import JobCancelledError, PauseController, ProgressSnapshot
+from src.core.threading_utils import (
+    CancellationToken,
+    JobCancelledError,
+    PauseController,
+    ProgressSnapshot,
+)
 
 logger = get_logger(__name__)
 
@@ -25,52 +31,77 @@ class WorkerSignals(QObject):
     progress = Signal(object)  # ProgressSnapshot
     result = Signal(object)
     error = Signal(str)
+    cancelled = Signal()
     finished = Signal()
 
 
 class TaskWorker(QRunnable):
-    """Generic background task runner executing heavy I/O strictly off the GUI thread."""
+    """GC-safe background task runner executing heavy I/O strictly off the GUI thread.
+
+    Always constructed with ``setAutoDelete(False)`` so the main window retains ownership
+    until the main-thread ``finished`` slot executes.
+    """
 
     def __init__(
         self,
-        fn: Callable[[PauseController, threading.Event, Callable[[ProgressSnapshot], None]], Any],
+        fn: Callable[
+            [PauseController, CancellationToken, Callable[[ProgressSnapshot], None]], Any
+        ],
         pause_controller: PauseController,
-        cancel_event: threading.Event,
+        cancel_token: CancellationToken,
     ) -> None:
         super().__init__()
+        self.setAutoDelete(False)
         self.signals = WorkerSignals()
         self._fn = fn
         self._pause = pause_controller
-        self._cancel = cancel_event
+        self._cancel = cancel_token
 
     @Slot()
     def run(self) -> None:
         try:
-            res = self._fn(self._pause, self._cancel, lambda snap: self.signals.progress.emit(snap))
-            self.signals.result.emit(res)
+            def _emit_progress(snap: ProgressSnapshot) -> None:
+                with contextlib.suppress(RuntimeError):
+                    self.signals.progress.emit(snap)
+
+            res = self._fn(self._pause, self._cancel, _emit_progress)
+            if self._cancel.is_set():
+                with contextlib.suppress(RuntimeError):
+                    self.signals.cancelled.emit()
+                with contextlib.suppress(RuntimeError):
+                    self.signals.result.emit(res)
+            else:
+                with contextlib.suppress(RuntimeError):
+                    self.signals.result.emit(res)
         except JobCancelledError:
-            self.signals.progress.emit(
-                ProgressSnapshot(stage="cancelled", current=0, total=0, message="Job cancelled.")
-            )
-            self.signals.result.emit(None)
+            with contextlib.suppress(RuntimeError):
+                self.signals.cancelled.emit()
+            with contextlib.suppress(RuntimeError):
+                self.signals.progress.emit(
+                    ProgressSnapshot(stage="cancelled", current=0, total=0, message="Job cancelled.")
+                )
         except Exception as exc:
             logger.error("Background worker failed: %s\n%s", exc, traceback.format_exc())
-            self.signals.error.emit(str(exc))
+            with contextlib.suppress(RuntimeError):
+                self.signals.error.emit(str(exc))
         finally:
-            self.signals.finished.emit()
+            with contextlib.suppress(RuntimeError):
+                self.signals.finished.emit()
 
 
 class ThumbnailSignals(QObject):
     """Signal carrying a decoded ``QImage`` (safe to pass across threads)."""
 
     loaded = Signal(str, object)  # (abs_path, QImage | None)
+    finished = Signal(object)  # (ThumbnailWorker,)
 
 
 class ThumbnailWorker(QRunnable):
-    """Decodes and downscales an image thumbnail off the GUI thread."""
+    """Decodes and downscales an image thumbnail off the GUI thread (``autoDelete=False``)."""
 
     def __init__(self, abs_path: str, max_size: int = 380) -> None:
         super().__init__()
+        self.setAutoDelete(False)
         self.signals = ThumbnailSignals()
         self._abs_path = abs_path
         self._max_size = max_size
@@ -93,7 +124,11 @@ class ThumbnailWorker(QRunnable):
         except Exception as exc:
             logger.debug("Thumbnail load skipped for %s: %s", self._abs_path, exc)
             qimg = None
-        self.signals.loaded.emit(self._abs_path, qimg)
+        finally:
+            with contextlib.suppress(RuntimeError):
+                self.signals.loaded.emit(self._abs_path, qimg)
+            with contextlib.suppress(RuntimeError):
+                self.signals.finished.emit(self)
 
 
 class ThumbnailLruCache:
@@ -138,4 +173,5 @@ class QtLogBridge(QObject):
         self.handler = CallbackLogHandler(self._on_record)
 
     def _on_record(self, level: str, line: str) -> None:
-        self.log_emitted.emit(level, line)
+        with contextlib.suppress(RuntimeError):
+            self.log_emitted.emit(level, line)

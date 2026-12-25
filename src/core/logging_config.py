@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import faulthandler
 import logging
 import re
 from collections.abc import Callable
+from datetime import UTC, datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from typing import TextIO
+
+_CRASH_FILE_HANDLE: TextIO | None = None
 
 LOG_FORMAT = "%(asctime)s | %(levelname)-8s | %(name)s | %(message)s"
 DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
@@ -103,3 +108,35 @@ def get_logger(name: str) -> logging.Logger:
     if name.startswith("mediavault"):
         return logging.getLogger(name)
     return logging.getLogger(f"mediavault.{name}")
+
+
+def enable_crash_handler(log_dir: Path) -> Path:
+    """Enable Python ``faulthandler`` writing native crash tracebacks to ``logs/crash.log``."""
+    global _CRASH_FILE_HANDLE
+    log_dir.mkdir(parents=True, exist_ok=True)
+    crash_log = log_dir / "crash.log"
+    try:
+        if _CRASH_FILE_HANDLE is not None and not _CRASH_FILE_HANDLE.closed:
+            _CRASH_FILE_HANDLE.close()
+        handle = crash_log.open("a", encoding="utf-8", errors="replace")
+        handle.write(f"\n=== MediaVault session start {datetime.now(UTC).isoformat()} ===\n")
+        handle.flush()
+        faulthandler.enable(file=handle, all_threads=True)
+        _CRASH_FILE_HANDLE = handle
+    except OSError:
+        pass
+    return crash_log
+
+
+def append_crash_traceback(log_dir: Path, header: str, traceback_text: str) -> None:
+    """Append a masked Python exception traceback to ``logs/crash.log``."""
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        crash_log = log_dir / "crash.log"
+        with crash_log.open("a", encoding="utf-8", errors="replace") as handle:
+            handle.write(f"\n[{datetime.now(UTC).isoformat()}] {header}\n")
+            handle.write(mask_secrets(traceback_text))
+            handle.write("\n")
+            handle.flush()
+    except OSError:
+        pass

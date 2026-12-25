@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -42,6 +43,7 @@ class ScanView(QWidget):
         pause_job: Callable[[], None],
         cancel_job: Callable[[], None],
         on_data_changed: Callable[[], None],
+        on_open_reset: Callable[[], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -50,6 +52,7 @@ class ScanView(QWidget):
         self._plugin = plugin
         self._start_job = start_job
         self._on_data_changed = on_data_changed
+        self._on_open_reset = on_open_reset
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 20, 24, 20)
@@ -75,8 +78,10 @@ class ScanView(QWidget):
         btn_row = QHBoxLayout()
         add_btn = QPushButton("+ Add Source Folder")
         add_btn.setObjectName("primaryBtn")
+        add_btn.setToolTip("Add a photo or video folder to scan. Source folders are strictly read-only.")
         add_btn.clicked.connect(self._add_folder)
         rm_btn = QPushButton("Remove Selected")
+        rm_btn.setToolTip("Remove this folder from MediaVault's catalog. Your files on disk are never touched.")
         rm_btn.clicked.connect(self._remove_selected)
         ro_pill = QLabel("READ-ONLY SOURCES ENFORCED")
         ro_pill.setObjectName("badgeOk")
@@ -106,39 +111,53 @@ class ScanView(QWidget):
         ign_row = QHBoxLayout()
         ign_row.addWidget(QLabel("Ignore patterns (comma-separated):"))
         self._ignore_edit = QLineEdit(", ".join(self._config.ignore_patterns))
+        self._ignore_edit.setToolTip("Comma-separated folder or file patterns skipped during scanning (e.g., $RECYCLE.BIN, @eaDir).")
         ign_row.addWidget(self._ignore_edit, 1)
         ol.addLayout(ign_row)
 
-        chk_row = QHBoxLayout()
-        self._resume_chk = QCheckBox("Resume / skip unchanged files (size + mtime checkpoint)")
+        chk_grid = QGridLayout()
+        chk_grid.setHorizontalSpacing(20)
+        chk_grid.setVerticalSpacing(6)
+        self._resume_chk = QCheckBox("Resume / skip unchanged files (faster re-scans)")
         self._resume_chk.setChecked(True)
-        self._hidden_chk = QCheckBox("Traverse hidden folders")
+        self._resume_chk.setToolTip("Skip files whose size and modified time have not changed since the last scan.")
+        self._hidden_chk = QCheckBox("Include hidden folders")
         self._hidden_chk.setChecked(self._config.include_hidden)
-        self._meta_only_missing_chk = QCheckBox("Extract metadata only for new/missing items")
+        self._hidden_chk.setToolTip("Traverse hidden subfolders (dotfiles or Windows hidden attribute).")
+        self._meta_only_missing_chk = QCheckBox("Read metadata only for new files")
         self._meta_only_missing_chk.setChecked(True)
+        self._meta_only_missing_chk.setToolTip("Uncheck to re-read EXIF/GPS/offline location for already scanned items.")
         self._cloud_chk = QCheckBox("Skip cloud-only placeholders (OneDrive)")
         self._cloud_chk.setChecked(self._config.skip_cloud_placeholders)
-        chk_row.addWidget(self._resume_chk)
-        chk_row.addWidget(self._hidden_chk)
-        chk_row.addWidget(self._meta_only_missing_chk)
-        chk_row.addWidget(self._cloud_chk)
-        chk_row.addStretch(1)
-        ol.addLayout(chk_row)
+        self._cloud_chk.setToolTip("Prevents silently triggering gigabytes of OneDrive/cloud downloads while scanning.")
+        chk_grid.addWidget(self._resume_chk, 0, 0)
+        chk_grid.addWidget(self._hidden_chk, 0, 1)
+        chk_grid.addWidget(self._meta_only_missing_chk, 1, 0)
+        chk_grid.addWidget(self._cloud_chk, 1, 1)
+        ol.addLayout(chk_grid)
         layout.addWidget(opt_card)
 
         # Actions & progress
         act_row = QHBoxLayout()
-        self._run_all_btn = QPushButton("Run Full Pipeline (Scan + Dedup + Metadata)")
+        self._run_all_btn = QPushButton("Scan Folders && Find Duplicates")
         self._run_all_btn.setObjectName("primaryBtn")
+        self._run_all_btn.setToolTip("Runs scan, exact BLAKE3 duplicate check, and ExifTool/ffprobe metadata extraction.")
         self._run_all_btn.clicked.connect(self._run_full_pipeline)
         self._run_scan_btn = QPushButton("Scan Only")
+        self._run_scan_btn.setToolTip("Only walk source folders and index file sizes/dates without hashing or metadata.")
         self._run_scan_btn.clicked.connect(self._run_scan_only)
-        self._run_meta_btn = QPushButton("Extract Metadata")
+        self._run_meta_btn = QPushButton("Read Metadata")
+        self._run_meta_btn.setToolTip("Extract camera details, taken dates, video info, and offline GPS locations.")
         self._run_meta_btn.clicked.connect(self._run_metadata_only)
         act_row.addWidget(self._run_all_btn)
         act_row.addWidget(self._run_scan_btn)
         act_row.addWidget(self._run_meta_btn)
         act_row.addStretch(1)
+        if self._on_open_reset is not None:
+            reset_link = QPushButton("Reset Data...")
+            reset_link.setToolTip("Open Data Management & Reset in Settings.")
+            reset_link.clicked.connect(self._on_open_reset)
+            act_row.addWidget(reset_link)
         layout.addLayout(act_row)
 
         self.job_bar = JobControlBar()

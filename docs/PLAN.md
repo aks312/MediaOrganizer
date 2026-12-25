@@ -11,8 +11,8 @@ This document tracks the phased implementation roadmap for **MediaVault** — a 
 | 2 | Domain-Agnostic Core Engine (`src/core/`) | Completed | WAL DB, resumable scanner, 2-stage BLAKE3 hasher, safe atomic exporter, Win32 SetFileTime, keyring config, plugin ABCs |
 | 3 | Media Domain Plugin (`src/plugins/media/`) | Completed | Formats/Live Photos, junk filter, persistent ExifTool + ffprobe + Pillow fallback, date/device/screenshot, pHash, strategies, optional Gemini enricher |
 | 4 | PySide6 Desktop GUI (`src/ui/`) | Completed | Light/Dark theme, 8 sidebar views, `QThreadPool` workers, pause/cancel, preview inspector, live logs |
-| 5 | Test Suite & Verification (`tests/`) | Completed | 74/74 pytest tests passing (zero skipped, incl. core AST boundary, paths/naming, dedup/pairing, classifiers/dates, exporter 5-step integrity, resilience/timeouts, AI retry/cache, 2,000-row paginated UI + override recalc); `ruff check src tests` clean |
-| 6 | Windows Packaging & Deployment | Verified (`MediaVault.exe`) | `dist\MediaVault\MediaVault.exe --self-test` exits 0 with `frozen: true`, schema v2, keyring, themes, and bundled `exiftool.exe` (13.71), `ffprobe.exe`, `ffmpeg.exe` in `dist\MediaVault\bin\`; portable ZIP built; Inno Setup `installer.iss` ready |
+| 5 | Test Suite & Verification (`tests/`) | Completed | 91/91 pytest tests passing (incl. smart AI skip, media-type breakdown excluding errors, `Sample File` join fix, Review & Apply AI suggestions + `ai_similar` tab, real ExifTool Windows Explorer `XPTitle`/`XPComment`/`XPKeywords`/`IPTC:Keywords` + untouched `ExifIFD:DateTimeOriginal` & Win32 timestamps, muted disabled Cancel QSS, tooltips on every button/checkbox); `ruff check src tests` clean |
+| 6 | Windows Packaging & Deployment | Verified (`MediaVault.exe`, v5) | Clean `build.bat` run built `dist\MediaVault\MediaVault.exe` + `release\MediaVault-portable-win64.zip` (`1,503 files, 192.3 MiB`); `--self-test` exits 0 with `schema_version: 5`, `status: "ok"`, and bundled `exiftool.exe`, `ffprobe.exe`, `ffmpeg.exe` |
 
 ---
 

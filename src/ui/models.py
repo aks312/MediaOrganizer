@@ -21,16 +21,28 @@ def format_bytes(num_bytes: int) -> str:
     return f"{val:.1f} TiB"
 
 
+def format_location(row: dict[str, Any]) -> str:
+    """Format resolved offline geolocation into a concise readable string."""
+    parts: list[str] = []
+    for key in ("location_place", "location_city", "location_state", "location_country"):
+        val = str(row.get(key) or "").strip()
+        if val and val not in parts:
+            parts.append(val)
+    return ", ".join(parts)
+
+
 class CatalogTableModel(QAbstractTableModel):
     """Virtualized model backing the Library Catalog review table."""
 
     HEADERS = (
         "File Name",
         "Category",
+        "Copies",
         "Size",
         "Capture Date",
         "Date Source",
         "Device",
+        "Location",
         "Resolution",
         "Screenshot",
         "AI Tags / Caption",
@@ -75,23 +87,27 @@ class CatalogTableModel(QAbstractTableModel):
             if col == 1:
                 return str(row.get("category", "")).upper()
             if col == 2:
-                return format_bytes(int(row.get("file_size") or 0))
+                return str(int(row.get("copy_count") or 1))
             if col == 3:
-                return (row.get("capture_date") or "Unknown")[:19].replace("T", " ")
+                return format_bytes(int(row.get("file_size") or 0))
             if col == 4:
+                return (row.get("capture_date") or "Unknown")[:19].replace("T", " ")
+            if col == 5:
                 src = row.get("date_source") or "none"
                 conf = row.get("date_confidence") or "none"
                 return f"{src} ({conf})"
-            if col == 5:
-                return row.get("normalized_device") or "Unknown"
             if col == 6:
+                return row.get("normalized_device") or "Unknown"
+            if col == 7:
+                return format_location(row) or "—"
+            if col == 8:
                 w, h = row.get("width"), row.get("height")
                 return f"{w}×{h}" if w and h else "—"
-            if col == 7:
+            if col == 9:
                 if row.get("is_screenshot"):
                     return f"Yes ({float(row.get('screenshot_score') or 0):.2f})"
                 return "No"
-            if col == 8:
+            if col == 10:
                 cap = row.get("ai_caption") or ""
                 tags_raw = row.get("ai_tags_json") or "[]"
                 try:
@@ -103,11 +119,13 @@ class CatalogTableModel(QAbstractTableModel):
                 return cap
 
         if role == Qt.ItemDataRole.ForegroundRole:
-            if col == 7 and row.get("is_screenshot"):
+            if col == 2 and int(row.get("copy_count") or 1) > 1:
+                return QColor("#2563EB")
+            if col == 9 and row.get("is_screenshot"):
                 return QColor("#D97706")
-            if col == 4 and row.get("date_confidence") == "low":
+            if col == 5 and row.get("date_confidence") == "low":
                 return QColor("#D97706")
-            if col == 4 and row.get("date_confidence") == "high":
+            if col == 5 and row.get("date_confidence") == "high":
                 return QColor("#059669")
 
         if role == Qt.ItemDataRole.ToolTipRole and col == 0:
@@ -214,4 +232,12 @@ class DictTableModel(QAbstractTableModel):
             key = self._columns[index.column()][0]
             val = self._rows[index.row()].get(key)
             return "" if val is None else str(val)
+        if role == Qt.ItemDataRole.ToolTipRole:
+            key = self._columns[index.column()][0]
+            row = self._rows[index.row()]
+            if key == "sample_file" and row.get("sample_path"):
+                return str(row["sample_path"])
+            val = row.get(key)
+            if val:
+                return str(val)
         return None

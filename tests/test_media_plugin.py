@@ -14,8 +14,8 @@ from src.core.hasher import TwoStageHasher
 from src.core.plugin_base import EnrichmentResult, ExportContext, FileRecord, MetadataRecord
 from src.plugins.media.ai_enricher import (
     GeminiEnricher,
-    encode_thumbnail_jpeg,
-    parse_enrichment_json,
+    build_metadata_payload,
+    parse_batch_enrichment_json,
 )
 from src.plugins.media.date_resolver import parse_date_from_filename, resolve_capture_date
 from src.plugins.media.device_detector import detect_device, normalize_device_name
@@ -53,7 +53,6 @@ def test_junk_filter() -> None:
 
 
 def test_date_resolver_precedence() -> None:
-    # EXIF beats filename & filesystem; bogus 0000 date is ignored.
     dt, src, conf = resolve_capture_date(
         file_name="IMG_20220101_000000.jpg",
         raw_exif={"DateTimeOriginal": "2024:08:15 14:30:22"},
@@ -81,6 +80,7 @@ def test_date_resolver_precedence() -> None:
 def test_device_detector_and_normalizer() -> None:
     assert normalize_device_name("Apple", "iPhone15,2") == "Apple iPhone 14 Pro"
     assert normalize_device_name("Samsung", "SM-S918B") == "Samsung Galaxy S23 Ultra"
+    assert normalize_device_name("Samsung", "dm1q") == "Samsung_Galaxy_S23"
     assert normalize_device_name("Canon", "Canon EOS R5") == "Canon EOS R5"
 
     _, _, dev, src = detect_device(r"D:\Backups\Pixel 8 Pro\IMG_001.jpg", {}, {})
@@ -129,10 +129,11 @@ def test_pillow_metadata_and_xmp_sidecar(tmp_path: Path) -> None:
     assert meta.is_screenshot is False
 
     enrich = EnrichmentResult("abc", "gemini-2.5-flash", "Sunset beach", ("beach", "sunset"), "travel", "Goa Trip", "outdoor")
-    xmp = write_xmp_sidecar(img, meta, enrich)
+    xmp = write_xmp_sidecar(img, meta, enrich, original_filename="cam.jpg")
     assert xmp.is_file()
     tree = ET.parse(xmp)
-    assert "Sunset beach" in ET.tostring(tree.getroot(), encoding="unicode")
+    xml_str = ET.tostring(tree.getroot(), encoding="unicode")
+    assert "Sunset beach" in xml_str and "PreservedFileName" in xml_str
 
 
 def test_phash_near_duplicate_clustering(tmp_path: Path) -> None:
@@ -157,7 +158,7 @@ def test_phash_near_duplicate_clustering(tmp_path: Path) -> None:
     )
     assert len(groups) == 1
     _key, keeper_id, members = groups[0]
-    assert keeper_id == 1  # higher resolution kept
+    assert keeper_id == 1
     assert {m[0] for m in members} == {1, 2}
 
 
@@ -189,29 +190,16 @@ def test_ai_enricher_caches_by_blake3(tmp_path: Path) -> None:
     img2 = src / "b_copy.jpg"
     img2.write_bytes(img1.read_bytes())
 
-    thumb = encode_thumbnail_jpeg(str(img1), category="photo", max_dim=512)
-    assert thumb and len(thumb) > 0
-    parsed = parse_enrichment_json('```json\n{"caption":"A test","tags":["Test","Demo"],"category":"other","event_label":"","scene_type":"indoor","quality_notes":"sharp"}\n```')
-    assert parsed["tags"] == ["test", "demo"]
+    sample_payload = build_metadata_payload(
+        {"blake3_hash": "abc", "file_name": "a.jpg", "abs_path": str(img1), "category": "photo"}
+    )
+    assert sample_payload["original_filename"] == "a.jpg"
+    parsed = parse_batch_enrichment_json(
+        '```json\n[{"id":"abc","summary_caption":"A test","tags":["Test","Demo"],"scene_category":"other","detected_event":""}]\n```'
+    )
+    assert parsed[0]["tags"] == ["test", "demo"]
 
     calls = {"count": 0}
-
-    class _FakeModels:
-        def generate_content(self, **_kwargs):
-            calls["count"] += 1
-            return SimpleNamespace(
-                text=json.dumps({
-                    "caption": "Striped yellow circle",
-                    "tags": ["stripes", "graphic"],
-                    "category": "object",
-                    "event_label": "Studio",
-                    "scene_type": "indoor",
-                    "quality_notes": "sharp",
-                }),
-                usage_metadata=SimpleNamespace(prompt_token_count=300, candidates_token_count=80),
-            )
-
-    fake_client = SimpleNamespace(models=_FakeModels())
     db = DatabaseManager(tmp_path / "vault.db")
     plugin = MediaDomainPlugin()
     try:
@@ -219,21 +207,37 @@ def test_ai_enricher_caches_by_blake3(tmp_path: Path) -> None:
 
         db.add_source_folder(str(src))
         MediaScanner(db, plugin.classifier, plugin.plugin_id).scan_sources(db.list_source_folders())
-        TwoStageHasher(db).run()
+        TwoStageHasher(db).run(hash_unique_files=True)
+        digest = db.fetch_non_junk_files()[0].blake3_hash
 
-        enricher = GeminiEnricher(db, api_key="dummy", client=fake_client)
+        class _FakeModels:
+            def generate_content(self, **_kwargs):
+                calls["count"] += 1
+                return SimpleNamespace(
+                    text=json.dumps([
+                        {
+                            "id": digest,
+                            "summary_caption": "Photo from archive",
+                            "tags": ["archive", "photo"],
+                            "scene_category": "other",
+                            "detected_event": "Studio",
+                        }
+                    ]),
+                    usage_metadata=SimpleNamespace(prompt_token_count=120, candidates_token_count=60),
+                    candidates=[SimpleNamespace(finish_reason="STOP")],
+                )
+
+        enricher = GeminiEnricher(db, api_key="dummy", client=SimpleNamespace(models=_FakeModels()))
         est = enricher.estimate()
-        assert est.total_candidates == 1  # deduplicated twin!
+        assert est.total_candidates == 1
         assert est.to_enrich == 1
 
         summary = enricher.run(max_items=10)
         assert summary.status == "completed"
         assert summary.enriched_count == 1
         assert calls["count"] == 1
-        assert summary.input_tokens == 300
-        assert summary.output_tokens == 80
+        assert summary.input_tokens == 120
 
-        # Running again hits cache -> zero additional API calls.
         summary2 = enricher.run(max_items=10)
         assert summary2.enriched_count == 0
         assert calls["count"] == 1

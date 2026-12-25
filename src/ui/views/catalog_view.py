@@ -71,6 +71,7 @@ class CatalogView(QWidget):
         header.addLayout(tbox, 1)
 
         csv_btn = QPushButton("Export CSV Report")
+        csv_btn.setToolTip("Save the catalog (including resolved offline locations) to a spreadsheet CSV file.")
         csv_btn.clicked.connect(self._export_csv)
         header.addWidget(csv_btn)
         layout.addLayout(header)
@@ -79,29 +80,40 @@ class CatalogView(QWidget):
         filt = QHBoxLayout()
         filt.setSpacing(8)
         self._search = QLineEdit()
-        self._search.setPlaceholderText("Search filename, path, device, AI tag, or caption...")
+        self._search.setPlaceholderText("Search filename, path, device, city/state/country, or AI tag...")
         self._search.textChanged.connect(self._reset_and_refresh)
         filt.addWidget(self._search, 2)
 
         self._cat_combo = QComboBox()
         self._cat_combo.addItems(["All", "photo", "video", "raw"])
+        self._cat_combo.setToolTip("Filter catalog rows by media type.")
         self._cat_combo.currentTextChanged.connect(self._reset_and_refresh)
         filt.addWidget(self._cat_combo)
 
         self._dev_combo = QComboBox()
         self._dev_combo.addItem("All Devices")
+        self._dev_combo.setToolTip("Filter catalog rows by camera or phone name.")
         self._dev_combo.currentTextChanged.connect(self._reset_and_refresh)
         filt.addWidget(self._dev_combo)
 
         self._shot_chk = QCheckBox("Screenshots only")
+        self._shot_chk.setToolTip("Show only files detected or manually marked as screenshots.")
         self._shot_chk.toggled.connect(self._reset_and_refresh)
         filt.addWidget(self._shot_chk)
 
         self._dup_chk = QCheckBox("Duplicates only")
+        self._dup_chk.setToolTip("Show only items that belong to a duplicate group.")
         self._dup_chk.toggled.connect(self._reset_and_refresh)
         filt.addWidget(self._dup_chk)
 
+        self._show_copies_chk = QCheckBox("Show duplicate copies")
+        self._show_copies_chk.setChecked(False)
+        self._show_copies_chk.setToolTip("Show every source occurrence instead of collapsing exact duplicates onto one row.")
+        self._show_copies_chk.toggled.connect(self._reset_and_refresh)
+        filt.addWidget(self._show_copies_chk)
+
         self._junk_chk = QCheckBox("Show junk")
+        self._junk_chk.setToolTip("Include temp, cache, OS clutter, and manually excluded junk items.")
         self._junk_chk.toggled.connect(self._reset_and_refresh)
         filt.addWidget(self._junk_chk)
         layout.addLayout(filt)
@@ -136,10 +148,12 @@ class CatalogView(QWidget):
         # Pagination footer
         pager = QHBoxLayout()
         self._prev_btn = QPushButton("← Previous")
+        self._prev_btn.setToolTip("Go to the previous page of catalog items.")
         self._prev_btn.clicked.connect(self._prev_page)
         self._page_lbl = QLabel("Page 1 / 1")
         self._page_lbl.setObjectName("pageSubtitle")
         self._next_btn = QPushButton("Next →")
+        self._next_btn.setToolTip("Go to the next page of catalog items.")
         self._next_btn.clicked.connect(self._next_page)
         pager.addWidget(self._prev_btn)
         pager.addWidget(self._page_lbl)
@@ -185,6 +199,7 @@ class CatalogView(QWidget):
             "include_junk": self._junk_chk.isChecked(),
             "only_screenshots": self._shot_chk.isChecked(),
             "only_duplicates": self._dup_chk.isChecked(),
+            "only_unique": not self._show_copies_chk.isChecked(),
             "device": "" if dev == "All Devices" else dev,
         }
         self._total_count = self._db.count_catalog(**kwargs)

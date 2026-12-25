@@ -48,7 +48,7 @@ class DuplicatesView(QWidget):
         self._config = config
         self._start_job = start_job
         self._on_data_changed = on_data_changed
-        self._groups_cache: dict[str, list[dict[str, Any]]] = {"exact": [], "near": []}
+        self._groups_cache: dict[str, list[dict[str, Any]]] = {"exact": [], "near": [], "ai_similar": []}
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 20, 24, 20)
@@ -66,19 +66,26 @@ class DuplicatesView(QWidget):
 
         # Controls bar
         ctrl = QHBoxLayout()
-        self._exact_btn = QPushButton("Run 2-Stage BLAKE3 Dedup")
+        self._exact_btn = QPushButton("Find Exact Duplicates")
         self._exact_btn.setObjectName("primaryBtn")
+        self._exact_btn.setToolTip(
+            "Find byte-for-byte identical files across all folders. Uses fast BLAKE3 hashing; originals are never deleted."
+        )
         self._exact_btn.clicked.connect(self._run_exact)
         ctrl.addWidget(self._exact_btn)
 
         ctrl.addSpacing(12)
-        ctrl.addWidget(QLabel("pHash max Hamming distance:"))
+        sim_lbl = QLabel("Visual similarity strictness:")
+        sim_lbl.setToolTip("Lower values require closer visual matches; higher values catch heavier edits (pHash Hamming distance).")
+        ctrl.addWidget(sim_lbl)
         self._thresh_spin = QSpinBox()
         self._thresh_spin.setRange(0, 20)
         self._thresh_spin.setValue(self._config.phash_threshold)
+        self._thresh_spin.setToolTip("Maximum pHash Hamming distance (default: 6). Lower = stricter matching.")
         ctrl.addWidget(self._thresh_spin)
 
-        self._near_btn = QPushButton("Run Perceptual Hash Clustering")
+        self._near_btn = QPushButton("Find Similar Photos")
+        self._near_btn.setToolTip("Group resized or re-compressed photos that look visually similar (uses pHash/dHash).")
         self._near_btn.clicked.connect(self._run_near)
         ctrl.addWidget(self._near_btn)
         ctrl.addStretch(1)
@@ -92,8 +99,10 @@ class DuplicatesView(QWidget):
         self._tabs = QTabWidget()
         self._exact_list, self._exact_table, self._exact_keeper_btn = self._build_tab("exact")
         self._near_list, self._near_table, self._near_keeper_btn = self._build_tab("near")
-        self._tabs.addTab(self._exact_container, "Exact Duplicates (BLAKE3)")
-        self._tabs.addTab(self._near_container, "Near-Duplicates (pHash/dHash)")
+        self._ai_sim_list, self._ai_sim_table, self._ai_sim_keeper_btn = self._build_tab("ai_similar")
+        self._tabs.addTab(self._exact_container, "Exact Duplicates")
+        self._tabs.addTab(self._near_container, "Similar Photos")
+        self._tabs.addTab(self._ai_sim_container, "AI-Suggested Similar (Review Only)")
         layout.addWidget(self._tabs, 1)
 
         self.refresh()
@@ -122,6 +131,7 @@ class DuplicatesView(QWidget):
         table.setAlternatingRowColors(True)
 
         keeper_btn = QPushButton("Set Selected File as Keeper")
+        keeper_btn.setToolTip("Keep this copy during export while marking other copies in the group as duplicates.")
         keeper_btn.clicked.connect(lambda _checked=False, k=kind: self._override_keeper(k))
         rv.addWidget(table, 1)
         rv.addWidget(keeper_btn, alignment=Qt.AlignmentFlag.AlignRight)
@@ -134,14 +144,17 @@ class DuplicatesView(QWidget):
 
         if kind == "exact":
             self._exact_container = container
-        else:
+        elif kind == "near":
             self._near_container = container
+        else:
+            self._ai_sim_container = container
         return glist, table, keeper_btn
 
     def refresh(self) -> None:
         for kind, glist, table in (
             ("exact", self._exact_list, self._exact_table),
             ("near", self._near_list, self._near_table),
+            ("ai_similar", self._ai_sim_list, self._ai_sim_table),
         ):
             groups = self._db.list_dedup_groups(kind)
             self._groups_cache[kind] = groups
@@ -158,7 +171,11 @@ class DuplicatesView(QWidget):
 
     def _show_group(self, kind: str, idx: int) -> None:
         groups = self._groups_cache[kind]
-        table = self._exact_table if kind == "exact" else self._near_table
+        table = (
+            self._exact_table
+            if kind == "exact"
+            else (self._near_table if kind == "near" else self._ai_sim_table)
+        )
         if not (0 <= idx < len(groups)):
             table.setRowCount(0)
             return
@@ -177,7 +194,11 @@ class DuplicatesView(QWidget):
             table.setItem(r, 5, QTableWidgetItem(str(m["abs_path"])))
 
     def _override_keeper(self, kind: str) -> None:
-        table = self._exact_table if kind == "exact" else self._near_table
+        table = (
+            self._exact_table
+            if kind == "exact"
+            else (self._near_table if kind == "near" else self._ai_sim_table)
+        )
         row = table.currentRow()
         if row < 0:
             return

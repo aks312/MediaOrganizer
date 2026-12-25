@@ -209,3 +209,123 @@ def test_lru_thumbnail_cache_cap_and_safe_close_with_active_worker(tmp_path: Pat
     win.close()
     app.processEvents()
     assert stopped.is_set()
+
+
+def test_unique_catalog_default_copies_badge_lazy_tree_and_reset_refresh(tmp_path: Path) -> None:
+    from PySide6.QtWidgets import QGroupBox, QPushButton
+
+    from src.core.hasher import TwoStageHasher
+    from src.core.plugin_base import ExportPlanItem
+    from src.core.scanner import MediaScanner
+    from src.ui.views.export_view import build_export_tree_index
+
+    app = QApplication.instance() or QApplication([])
+    src = tmp_path / "src"
+    p1 = make_test_image(src / "a.jpg", color=(30, 80, 150))
+    p2 = src / "b_copy.jpg"
+    p2.write_bytes(p1.read_bytes())
+
+    cfg = AppConfig(data_dir=str(tmp_path), default_destination=str(tmp_path / "out"))
+    db = DatabaseManager(cfg.db_path)
+    plugin = MediaDomainPlugin()
+    secrets = SecretStore(service="MediaVaultUniqueUiTest")
+    db.add_source_folder(str(src))
+    MediaScanner(db, plugin.classifier, plugin.plugin_id).scan_sources(db.list_source_folders())
+    TwoStageHasher(db).run()
+
+    win = MainWindow(config=cfg, db=db, plugin=plugin, secrets=secrets)
+    try:
+        # Default catalog shows ONLY 1 unique canonical item with Copies == 2
+        win._catalog.refresh()
+        assert win._catalog._total_count == 1
+        row0 = win._catalog._model.row_at(0)
+        assert row0 is not None and row0["copy_count"] == 2
+
+        # Toggle "Show duplicate copies" -> shows both rows
+        win._catalog._show_copies_chk.setChecked(True)
+        assert win._catalog._total_count == 2
+
+        # Dashboard shows unique vs scanned metrics
+        stats = db.get_dashboard_stats()
+        assert stats["unique_media_count"] == 1 and stats["media_count"] == 2
+
+        # Lazy Folder Tree index rolls up 2,000 items cleanly & renders only top level initially
+        big_plan = [
+            ExportPlanItem(
+                file_id=i,
+                source_path=rf"C:\Src\img_{i}.jpg",
+                destination_path=str(tmp_path / "out" / "Camera_Roll" / "2025" / "11 - November" / f"img_{i}.jpg"),
+                source_size=1024,
+                source_hash=None,
+                collision_action="copy",
+            )
+            for i in range(2000)
+        ]
+        root_node = build_export_tree_index(big_plan, str(tmp_path / "out"))
+        assert root_node.file_count == 2000
+        assert root_node.total_bytes == 2000 * 1024
+
+        win._export._on_plan_ready(big_plan)
+        assert win._export._tree.topLevelItemCount() == 1
+        top = win._export._tree.topLevelItem(0)
+        assert "2,000 file(s)" in top.text(1)
+
+        # Verify plain QLabels have NO literal "&&", while mnemonic widgets escape "&" as "&&".
+        from PySide6.QtWidgets import QCheckBox, QLabel
+
+        for lbl in win.findChildren(QLabel):
+            assert "&&" not in lbl.text(), f"Literal '&&' rendered in QLabel: {lbl.text()!r}"
+        for w in win.findChildren(QPushButton) + win.findChildren(QGroupBox) + win.findChildren(QCheckBox):
+            txt = w.title() if isinstance(w, QGroupBox) else w.text()
+            cleaned = txt.replace("&&", "")
+            assert "&" not in cleaned, f"Unescaped ampersand in mnemonic widget text: {txt!r}"
+
+        # Android / Samsung codename normalization check
+        from src.plugins.media.device_detector import normalize_device_name
+
+        assert normalize_device_name("Samsung", "dm1q") == "Samsung_Galaxy_S23"
+        assert normalize_device_name("Samsung", "dm2q") == "Samsung_Galaxy_S23_Plus"
+        assert normalize_device_name("Samsung", "dm3q") == "Samsung_Galaxy_S23_Ultra"
+        assert normalize_device_name("Samsung", "e1q") == "Samsung_Galaxy_S24"
+        assert normalize_device_name("Samsung", "e3q") == "Samsung_Galaxy_S24_Ultra"
+        assert normalize_device_name("Google", "husky") == "Google_Pixel_8_Pro"
+
+        # Verify disabled Cancel button uses muted disabled QSS (not active bright red #DC2626/#EF4444)
+        from src.ui.theme import build_stylesheet
+
+        for mode in ("light", "dark"):
+            qss = build_stylesheet(mode)
+            assert "QPushButton#dangerBtn:disabled" in qss
+            disabled_block = qss.split("QPushButton#dangerBtn:disabled", 1)[1].split("}", 1)[0]
+            assert "#DC2626" not in disabled_block and "#EF4444" not in disabled_block
+
+        # Verify every primary action button & checkbox across the UI has a plain-English tooltip
+        for btn in win.findChildren(QPushButton):
+            assert btn.toolTip().strip() != "", f"Missing tooltip on button: {btn.text()!r}"
+        for chk in win.findChildren(QCheckBox):
+            assert chk.toolTip().strip() != "", f"Missing tooltip on checkbox: {chk.text()!r}"
+
+        # Verify Sample File column populates in AIEnrichView
+        from src.core.plugin_base import EnrichmentResult
+
+        db.upsert_enrichment(
+            EnrichmentResult(
+                blake3_hash=db.fetch_non_junk_files()[0].blake3_hash or "h0",
+                model_name="gemini-2.5-flash",
+                caption="Sample test caption",
+                tags=("test",),
+            )
+        )
+        win._ai.refresh()
+        assert win._ai._model.rowCount() >= 1
+        sample_idx = win._ai._model.index(0, 0)
+        assert win._ai._model.data(sample_idx) in {"a.jpg", "b_copy.jpg"}
+
+        # Reset UI refresh clears export tree & catalog state immediately
+        db.clear_catalog(keep_ai_cache=True)
+        win._on_data_reset(False)
+        assert win._export._tree.topLevelItemCount() == 0
+        assert win._catalog._total_count == 0
+    finally:
+        win.close()
+        app.processEvents()

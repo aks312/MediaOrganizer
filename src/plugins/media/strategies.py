@@ -66,6 +66,68 @@ def _base_prefix(
     return None
 
 
+_FULL_MONTH_NAMES = (
+    "",
+    "01 - January",
+    "02 - February",
+    "03 - March",
+    "04 - April",
+    "05 - May",
+    "06 - June",
+    "07 - July",
+    "08 - August",
+    "09 - September",
+    "10 - October",
+    "11 - November",
+    "12 - December",
+)
+_SOCIAL_APP_RE = re.compile(
+    r"(whatsapp|telegram|signal|instagram|facebook|snapchat|messenger|wechat|viber)",
+    re.IGNORECASE,
+)
+
+
+class HybridBucketStrategy(FolderStrategy):
+    """Default hybrid bucket + chronological hierarchy.
+
+    Produces:
+    - ``Screenshots/YYYY/MM - MonthName``
+    - ``RAW/YYYY/MM - MonthName``
+    - ``Social_Apps/YYYY/MM - MonthName``
+    - ``Camera_Roll/YYYY/MM - MonthName``
+    - ``Unsorted_NoDate``
+    """
+
+    name = "hybrid_bucket"
+    description = "Hybrid Bucket + Date (Camera_Roll / RAW / Screenshots / Social_Apps)"
+
+    def compute_relative_folder(
+        self,
+        file_record: FileRecord,
+        metadata: MetadataRecord | None,
+        context: ExportContext,
+        enrichment: EnrichmentResult | None = None,
+    ) -> Path:
+        dt = _extract_dt(metadata)
+        if dt is None:
+            return Path(UNSORTED_NO_DATE_FOLDER)
+
+        date_part = Path(f"{dt.year:04d}", _FULL_MONTH_NAMES[dt.month])
+        device_str = (metadata.normalized_device if metadata else None) or ""
+
+        if metadata is not None and metadata.is_screenshot:
+            bucket = "Screenshots"
+        elif file_record.category == "raw":
+            bucket = "RAW"
+        elif _SOCIAL_APP_RE.search(file_record.abs_path) or _SOCIAL_APP_RE.search(device_str):
+            bucket = "Social_Apps"
+        elif context.split_videos and file_record.category == "video":
+            bucket = "Videos"
+        else:
+            bucket = "Camera_Roll"
+        return Path(bucket) / date_part
+
+
 class DateYearMonthStrategy(FolderStrategy):
     name = "date_year_month"
     description = "YYYY / MM (e.g., 2024/08)"
@@ -300,8 +362,9 @@ class TemplateNamingStrategy(NamingStrategy):
 
 
 def default_folder_strategies() -> list[FolderStrategy]:
-    """Return all built-in media folder organization strategies."""
+    """Return all built-in media folder organization strategies (Hybrid Bucket first/default)."""
     return [
+        HybridBucketStrategy(),
         DateYearMonthStrategy(),
         DateYearMonthNameStrategy(),
         DateYearOnlyStrategy(),

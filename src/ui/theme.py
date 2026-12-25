@@ -202,6 +202,7 @@ QPushButton:hover {{
 QPushButton:disabled {{
     color: {p['text_muted']};
     background-color: {p['surface_alt']};
+    border: 1px solid {p['border']};
 }}
 QPushButton#primaryBtn {{
     background-color: {p['accent']};
@@ -213,8 +214,9 @@ QPushButton#primaryBtn:hover {{
     background-color: {p['accent_hover']};
 }}
 QPushButton#primaryBtn:disabled {{
-    background-color: {p['border']};
+    background-color: {p['surface_alt']};
     color: {p['text_muted']};
+    border: 1px solid {p['border']};
 }}
 QPushButton#dangerBtn {{
     background-color: {p['danger']};
@@ -224,6 +226,11 @@ QPushButton#dangerBtn {{
 }}
 QPushButton#dangerBtn:hover {{
     background-color: #B91C1C;
+}}
+QPushButton#dangerBtn:disabled {{
+    background-color: {'#3B2D30' if mode == 'dark' else '#E8DCDE'};
+    color: {'#8E7A7E' if mode == 'dark' else '#9C8A8D'};
+    border: 1px solid {'#4E3A3E' if mode == 'dark' else '#D5C5C8'};
 }}
 QLineEdit, QPlainTextEdit, QTextEdit, QComboBox, QSpinBox, QDoubleSpinBox {{
     background-color: {p['surface']};

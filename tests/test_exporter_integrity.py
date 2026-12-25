@@ -70,6 +70,7 @@ def test_export_order_xmp_preserved_filename_and_win32_timestamps(tmp_path: Path
             naming_template="{screen}{device}_{date}_{orig}",
             dry_run=False,
             write_xmp_sidecars=True,
+            embed_xmp_tags=False,
             preserve_timestamps=True,
             disk_space_margin_bytes=1024,
         )
@@ -119,7 +120,17 @@ def test_embedded_xmp_records_post_xmp_hash_without_false_failure(tmp_path: Path
     plugin = MediaDomainPlugin()
 
     # Simulate an embedded ExifTool XMP write that appends bytes to the destination copy.
-    def _fake_embed(destination_path: Path, _m, _e=None, *, embed_tags=False, original_filename="", write_sidecar=True):
+    def _fake_embed(
+        destination_path: Path,
+        _m,
+        _e=None,
+        *,
+        embed_tags=False,
+        original_filename="",
+        write_sidecar=True,
+        sidecar_for_raw=True,
+        write_ai_xmp=True,
+    ):
         with destination_path.open("ab") as fh:
             fh.write(b"<!--XMP:" + original_filename.encode("utf-8") + b"-->")
         return True, None, True
@@ -200,6 +211,92 @@ def test_stale_mvtmp_cleanup_and_cancel_resume(tmp_path: Path) -> None:
         )
         assert resumed.status == "completed"
         assert resumed.copied_count == 2
+    finally:
+        plugin.close()
+        db.close_all()
+
+
+def test_hybrid_bucket_raw_avi_sidecar_and_resumable_skip(tmp_path: Path) -> None:
+    from src.core.plugin_base import FileRecord, MetadataRecord
+    from src.plugins.media.strategies import UNSORTED_NO_DATE_FOLDER, HybridBucketStrategy
+
+    strat = HybridBucketStrategy()
+    from src.core.plugin_base import ExportContext
+
+    ctx = ExportContext(tmp_path / "out", "hybrid_bucket", "{screen}{device}_{date}_{orig}")
+    cam = FileRecord(1, 1, r"C:\DCIM\IMG_1.jpg", "IMG_1.jpg", "IMG_1.jpg", ".jpg", "jpg", "photo", 10, 0, 0, 0)
+    raw = FileRecord(2, 1, r"C:\DCIM\IMG_2.cr3", "IMG_2.cr3", "IMG_2.cr3", ".cr3", "cr3", "raw", 10, 0, 0, 0)
+    wa = FileRecord(3, 1, r"C:\WhatsApp Images\IMG_3.jpg", "IMG_3.jpg", "IMG_3.jpg", ".jpg", "jpg", "photo", 10, 0, 0, 0)
+    shot = FileRecord(4, 1, r"C:\Screenshots\s.png", "s.png", "s.png", ".png", "png", "photo", 10, 0, 0, 0)
+    m_date = MetadataRecord(capture_date="2025-11-10T12:00:00", normalized_device="Apple iPhone 15")
+    m_shot = MetadataRecord(capture_date="2025-11-10T12:00:00", normalized_device="WindowsPC", is_screenshot=True)
+    m_none = MetadataRecord(capture_date=None)
+
+    assert strat.compute_relative_folder(cam, m_date, ctx) == Path("Camera_Roll/2025/11 - November")
+    assert strat.compute_relative_folder(raw, m_date, ctx) == Path("RAW/2025/11 - November")
+    assert strat.compute_relative_folder(wa, m_date, ctx) == Path("Social_Apps/2025/11 - November")
+    assert strat.compute_relative_folder(shot, m_shot, ctx) == Path("Screenshots/2025/11 - November")
+    assert strat.compute_relative_folder(cam, m_none, ctx) == Path(UNSORTED_NO_DATE_FOLDER)
+
+    # Embedded XMP default writes NO sidecar for JPEG when embed succeeds, but emits sidecar for .avi/.cr3
+    from src.plugins.media.metadata import MediaMetadataExtractor
+
+    extractor = MediaMetadataExtractor()
+    try:
+        avi = tmp_path / "clip.avi"
+        avi.write_bytes(b"AVI_DUMMY")
+        ok_avi, sc_avi, mod_avi = extractor.write_destination_metadata_ex(
+            avi, m_date, embed_tags=True, original_filename="orig.avi", write_sidecar=False, sidecar_for_raw=True
+        )
+        assert ok_avi is True and sc_avi is not None and sc_avi.is_file() and mod_avi is False
+
+        cr3 = tmp_path / "raw.cr3"
+        cr3.write_bytes(b"RAW_DUMMY")
+        ok_cr3, sc_cr3, mod_cr3 = extractor.write_destination_metadata_ex(
+            cr3, m_date, embed_tags=True, original_filename="orig.cr3", write_sidecar=False, sidecar_for_raw=True
+        )
+        assert ok_cr3 is True and sc_cr3 is not None and sc_cr3.is_file() and mod_cr3 is False
+    finally:
+        extractor.close()
+
+    # Resumable export skips already-verified destination files on second run
+    src = tmp_path / "src_res"
+    dest = tmp_path / "dest_res"
+    make_test_image(src / "r1.jpg", exif_dt="2025:11:10 12:00:00")
+    db = DatabaseManager(tmp_path / "res.db")
+    plugin = MediaDomainPlugin()
+    try:
+        db.add_source_folder(str(src))
+        MediaScanner(db, plugin.classifier, plugin.plugin_id).scan_sources(db.list_source_folders())
+        TwoStageHasher(db).run(hash_unique_files=True)
+        run_metadata_extraction(db, plugin)
+        exporter = SafeExporter(db, plugin)
+        plan = exporter.build_export_plan(dest, strategy_name="hybrid_bucket", naming_template="{screen}{device}_{date}_{orig}")
+        r1 = exporter.execute_export(
+            plan,
+            dest,
+            strategy_name="hybrid_bucket",
+            naming_template="{screen}{device}_{date}_{orig}",
+            dry_run=False,
+            write_xmp_sidecars=False,
+            embed_xmp_tags=False,
+            resume_skip_verified=True,
+            disk_space_margin_bytes=1024,
+        )
+        assert r1.copied_count == 1
+        r2 = exporter.execute_export(
+            plan,
+            dest,
+            strategy_name="hybrid_bucket",
+            naming_template="{screen}{device}_{date}_{orig}",
+            dry_run=False,
+            write_xmp_sidecars=False,
+            embed_xmp_tags=False,
+            resume_skip_verified=True,
+            disk_space_margin_bytes=1024,
+        )
+        assert r2.copied_count == 0 and r2.skipped_count == 1
+        assert db.list_export_items(r2.run_id)[0]["collision_action"] == "skip_verified_resume"
     finally:
         plugin.close()
         db.close_all()

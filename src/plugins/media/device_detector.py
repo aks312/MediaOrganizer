@@ -39,6 +39,44 @@ _SAMSUNG_MODELS: dict[str, str] = {
     "sm-g991": "Galaxy S21",
 }
 
+# Android / Samsung / GCam / Pixel / Vivo codenames -> clean normalized identifiers.
+_CODENAME_MODELS: dict[str, str] = {
+    "dm1q": "Samsung_Galaxy_S23",
+    "dm2q": "Samsung_Galaxy_S23_Plus",
+    "dm3q": "Samsung_Galaxy_S23_Ultra",
+    "e1q": "Samsung_Galaxy_S24",
+    "e2q": "Samsung_Galaxy_S24_Plus",
+    "e3q": "Samsung_Galaxy_S24_Ultra",
+    "e1s": "Samsung_Galaxy_S24",
+    "e2s": "Samsung_Galaxy_S24_Plus",
+    "pa1q": "Samsung_Galaxy_S25",
+    "pa2q": "Samsung_Galaxy_S25_Plus",
+    "pa3q": "Samsung_Galaxy_S25_Ultra",
+    "r0q": "Samsung_Galaxy_S22",
+    "g0q": "Samsung_Galaxy_S22_Plus",
+    "b0q": "Samsung_Galaxy_S22_Ultra",
+    "o1q": "Samsung_Galaxy_S21",
+    "t2q": "Samsung_Galaxy_S21_Plus",
+    "p3q": "Samsung_Galaxy_S21_Ultra",
+    "husky": "Google_Pixel_8_Pro",
+    "shiba": "Google_Pixel_8",
+    "cheetah": "Google_Pixel_7_Pro",
+    "panther": "Google_Pixel_7",
+    "komodo": "Google_Pixel_9_Pro_XL",
+    "caiman": "Google_Pixel_9_Pro",
+    "tokay": "Google_Pixel_9",
+    "v2227": "Vivo_X90_Pro",
+    "v2309": "Vivo_X100_Pro",
+    "v2324": "Vivo_X100",
+    "v2405": "Vivo_X200_Pro",
+}
+
+_WINDOWS_SNIP_RE = re.compile(
+    r"^screenshot[\s_]+(20\d{2}|19\d{2})[-_.](0[1-9]|1[0-2])[-_.](0[1-9]|[12]\d|3[01])[\s_-]+([01]\d|2[0-3])([0-5]\d)([0-5]\d)(?:\s*\(\d+\))?\.(png|jpg|jpeg)$",
+    re.IGNORECASE,
+)
+_WINDOWS_SCREENSHOT_NUM_RE = re.compile(r"^screenshot\s*\(\d+\)\.(png|jpg|jpeg)$", re.IGNORECASE)
+
 _FOLDER_DEVICE_HINTS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\b(iphone\s*\d{1,2}(?:\s*(?:pro\s*max|pro|plus|mini))?)\b", re.I), "Apple"),
     (re.compile(r"\b(pixel\s*\d{1,2}(?:\s*(?:pro\s*xl|pro|a))?)\b", re.I), "Google"),
@@ -74,6 +112,12 @@ def normalize_device_name(make: str | None, model: str | None) -> str:
         return "Unknown"
 
     low_model = raw_model.lower()
+    if low_model in _CODENAME_MODELS:
+        return _CODENAME_MODELS[low_model]
+    for code, friendly in _CODENAME_MODELS.items():
+        if re.search(rf"(?<![a-z0-9]){re.escape(code)}(?![a-z0-9])", low_model):
+            return friendly
+
     if low_model in _APPLE_MODELS:
         return f"Apple {_APPLE_MODELS[low_model]}"
 
@@ -150,6 +194,11 @@ def detect_device(
 
     if make or model:
         return make, model, normalize_device_name(make, model), "metadata"
+
+    # Filename pattern detection for Windows Snipping Tool screenshots (no camera EXIF).
+    file_name = Path(abs_path).name
+    if _WINDOWS_SNIP_RE.match(file_name) or _WINDOWS_SCREENSHOT_NUM_RE.match(file_name):
+        return None, "WindowsPC", "WindowsPC", "filename_pattern"
 
     # Folder-path heuristic fallback.
     path_str = str(abs_path)

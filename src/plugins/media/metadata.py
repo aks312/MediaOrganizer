@@ -36,6 +36,18 @@ except Exception:
 _EXIFTOOL_READY = "{ready}"
 _ISO6709_RE = re.compile(r"([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)")
 _NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+_SIDECAR_ONLY_EXTENSIONS = frozenset(
+    {".avi", ".mkv", ".wmv", ".flv", ".ts", ".mts", ".m2ts", ".webm", ".ogv", ".asf"}
+)
+_RAW_EXTENSIONS = frozenset(
+    {
+        ".dng", ".cr2", ".cr3", ".crw", ".nef", ".nrw", ".arw", ".srf", ".sr2",
+        ".orf", ".rw2", ".raw", ".raf", ".pef", ".srw", ".erf", ".3fr", ".iiq",
+        ".rwl", ".x3f",
+    }
+)
+_WINDOWS_JPEG_TIFF_EXTS = frozenset({".jpg", ".jpeg", ".jpe", ".tif", ".tiff"})
+_WINDOWS_VIDEO_EXTS = frozenset({".mp4", ".mov", ".m4v"})
 
 
 class ExifToolClient:
@@ -94,10 +106,14 @@ class ExifToolClient:
         logger.info("Started persistent ExifTool process: %s", self.executable)
         return self._proc
 
-    def execute(self, args: list[str]) -> str:
-        """Run one ExifTool command with enforced timeout and automatic restart on hang/crash."""
+    def execute(self, args: list[str], *, cancel_event: threading.Event | None = None) -> str:
+        """Run one ExifTool command with enforced timeout, instant cancel, and auto-restart."""
         with self._lock:
             for attempt in range(2):
+                if cancel_event is not None and cancel_event.is_set():
+                    from src.core.threading_utils import JobCancelledError
+
+                    raise JobCancelledError("ExifTool execution cancelled.")
                 try:
                     was_running = self._proc is not None and self._proc.poll() is None
                     proc = self._ensure_started()
@@ -113,13 +129,23 @@ class ExifToolClient:
                     proc.stdin.flush()
 
                     lines: list[str] = []
+                    waited = 0.0
+                    poll_slice = 0.1
                     while True:
+                        if cancel_event is not None and cancel_event.is_set():
+                            self.terminate_active()
+                            from src.core.threading_utils import JobCancelledError
+
+                            raise JobCancelledError("ExifTool execution cancelled.")
                         try:
-                            line = self._stdout_queue.get(timeout=self.timeout_sec)
+                            line = self._stdout_queue.get(timeout=min(poll_slice, self.timeout_sec))
                         except queue.Empty as exc:
-                            raise TimeoutError(
-                                f"ExifTool timed out after {self.timeout_sec:.1f}s."
-                            ) from exc
+                            waited += poll_slice
+                            if waited >= self.timeout_sec:
+                                raise TimeoutError(
+                                    f"ExifTool timed out after {self.timeout_sec:.1f}s."
+                                ) from exc
+                            continue
                         if line is None:
                             raise BrokenPipeError("ExifTool stdout closed unexpectedly.")
                         if line.strip() == _EXIFTOOL_READY:
@@ -127,24 +153,85 @@ class ExifToolClient:
                         lines.append(line)
                     return "".join(lines)
                 except (OSError, BrokenPipeError, TimeoutError) as exc:
+                    if cancel_event is not None and cancel_event.is_set():
+                        from src.core.threading_utils import JobCancelledError
+
+                        raise JobCancelledError("ExifTool execution cancelled.") from exc
                     logger.warning("ExifTool command failed (attempt %d): %s", attempt + 1, exc)
                     self.close()
             raise RuntimeError("Persistent ExifTool process failed after restart.")
 
-    def read_metadata_batch(self, paths: list[str]) -> dict[str, dict[str, Any]]:
-        """Extract JSON metadata for a batch of file paths in one ExifTool invocation."""
+    def read_metadata_batch(
+        self,
+        paths: list[str],
+        *,
+        chunk_size: int = 80,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Extract JSON metadata (with built-in offline ``-api geolocation``) in chunked batches.
+
+        Falls back to single-file extraction if a corrupt file poisons a batch chunk.
+        """
         if not paths:
             return {}
-        raw = self.execute(["-json", "-n", "-G1", "-struct", *paths])
-        if not raw.strip():
-            return {}
-        parsed = json.loads(raw)
+        from src.core.threading_utils import JobCancelledError
+
         result: dict[str, dict[str, Any]] = {}
-        for item in parsed:
-            src = item.get("SourceFile")
-            if src:
-                result[os.path.normcase(os.path.abspath(str(src)))] = item
+        step = max(1, chunk_size)
+        for start in range(0, len(paths), step):
+            if cancel_event is not None and cancel_event.is_set():
+                raise JobCancelledError("ExifTool batch cancelled.")
+            chunk = paths[start : start + step]
+            try:
+                raw = self.execute(
+                    ["-api", "geolocation", "-json", "-n", "-G1", "-struct", *chunk],
+                    cancel_event=cancel_event,
+                )
+                if not raw.strip():
+                    continue
+                parsed = json.loads(raw)
+                for item in parsed:
+                    src = item.get("SourceFile")
+                    if src:
+                        result[os.path.normcase(os.path.abspath(str(src)))] = item
+            except JobCancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "ExifTool batch chunk failed (%d files); retrying individually: %s",
+                    len(chunk),
+                    exc,
+                )
+                for single in chunk:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise JobCancelledError("ExifTool retry cancelled.") from exc
+                    try:
+                        raw_one = self.execute(
+                            ["-api", "geolocation", "-json", "-n", "-G1", "-struct", single],
+                            cancel_event=cancel_event,
+                        )
+                        if not raw_one.strip():
+                            continue
+                        parsed_one = json.loads(raw_one)
+                        for item in parsed_one:
+                            src = item.get("SourceFile")
+                            if src:
+                                result[os.path.normcase(os.path.abspath(str(src)))] = item
+                    except JobCancelledError:
+                        raise
+                    except Exception as one_exc:
+                        logger.warning("ExifTool single-file retry failed for %s: %s", single, one_exc)
         return result
+
+    def terminate_active(self) -> None:
+        """Immediately kill the running ExifTool process and unblock any waiting reader."""
+        proc = self._proc
+        self._proc = None
+        if proc is not None:
+            with contextlib.suppress(OSError):
+                proc.kill()
+        with contextlib.suppress(Exception):
+            self._stdout_queue.put_nowait(None)
 
     def write_xmp_tags(self, destination_path: Path, tags: dict[str, str | list[str]]) -> bool:
         """Embed XMP/IPTC tags into a **destination copy only** via ExifTool."""
@@ -181,11 +268,21 @@ class ExifToolClient:
 
 
 class FfprobeClient:
-    """Subprocess wrapper around ``ffprobe`` returning parsed video/audio stream metadata."""
+    """Subprocess wrapper around ``ffprobe`` with timeout and instant kill-hook support."""
 
     def __init__(self, executable: Path, *, timeout_sec: float = 20.0) -> None:
         self.executable = executable
         self.timeout_sec = timeout_sec
+        self._active_lock = threading.Lock()
+        self._active_proc: subprocess.Popen[str] | None = None
+
+    def terminate_active(self) -> None:
+        """Immediately terminate any in-flight ``ffprobe`` subprocess."""
+        with self._active_lock:
+            proc = self._active_proc
+        if proc is not None and proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.kill()
 
     def probe(self, path: str | Path) -> dict[str, Any]:
         """Run ffprobe read-only on a media file and return parsed JSON dict."""
@@ -200,21 +297,34 @@ class FfprobeClient:
             str(path),
         ]
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 cmd,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=self.timeout_sec,
-                check=False,
                 creationflags=_NO_WINDOW_FLAGS,
             )
-            if proc.returncode != 0 or not proc.stdout.strip():
+            with self._active_lock:
+                self._active_proc = proc
+            try:
+                stdout, _ = proc.communicate(timeout=self.timeout_sec)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                proc.communicate()
                 return {}
-            data = json.loads(proc.stdout)
+            finally:
+                with self._active_lock:
+                    if self._active_proc is proc:
+                        self._active_proc = None
+
+            if proc.returncode != 0 or not stdout.strip():
+                return {}
+            data = json.loads(stdout)
             return data if isinstance(data, dict) else {}
-        except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        except (OSError, ValueError) as exc:
             logger.debug("ffprobe failed for %s: %s", path, exc)
             return {}
 
@@ -301,6 +411,64 @@ def _parse_pillow_gps(gps_ifd: dict[Any, Any]) -> tuple[float | None, float | No
     return lat, lon
 
 
+def _lookup_str(raw: dict[str, Any], *keys: str) -> str | None:
+    for key in keys:
+        if key in raw and raw[key] not in (None, ""):
+            text = str(raw[key]).strip()
+            if text:
+                return text
+        suffix = key.split(":")[-1].lower()
+        for k, v in raw.items():
+            if k.split(":")[-1].lower() == suffix and v not in (None, ""):
+                text = str(v).strip()
+                if text:
+                    return text
+    return None
+
+
+def _parse_location(
+    raw_exif: dict[str, Any],
+) -> tuple[str | None, str | None, str | None, str | None, str | None, str | None, str | None]:
+    """Resolve offline location from explicit IPTC/XMP tags and ExifTool ``-api geolocation``."""
+    subloc = _lookup_str(
+        raw_exif, "XMP-iptcCore:Location", "IPTC:Sub-location", "Sub-location", "Location"
+    )
+    iptc_city = _lookup_str(raw_exif, "IPTC:City", "XMP-photoshop:City", "City")
+    iptc_state = _lookup_str(
+        raw_exif, "IPTC:Province-State", "XMP-photoshop:State", "Province-State", "State"
+    )
+    iptc_country = _lookup_str(
+        raw_exif, "IPTC:Country-PrimaryLocationName", "XMP-photoshop:Country", "Country"
+    )
+    iptc_cc = _lookup_str(
+        raw_exif,
+        "IPTC:Country-PrimaryLocationCode",
+        "XMP-iptcCore:CountryCode",
+        "CountryCode",
+    )
+
+    geo_city = _lookup_str(raw_exif, "ExifTool:GeolocationCity", "GeolocationCity")
+    geo_district = _lookup_str(raw_exif, "ExifTool:GeolocationSubregion", "GeolocationSubregion")
+    geo_state = _lookup_str(raw_exif, "ExifTool:GeolocationRegion", "GeolocationRegion")
+    geo_country = _lookup_str(raw_exif, "ExifTool:GeolocationCountry", "GeolocationCountry")
+    geo_cc = _lookup_str(raw_exif, "ExifTool:GeolocationCountryCode", "GeolocationCountryCode")
+
+    city = iptc_city or geo_city
+    district = geo_district
+    state = iptc_state or geo_state
+    country = iptc_country or geo_country
+    cc = (iptc_cc or geo_cc or "").upper() or None
+    place = subloc or geo_city or iptc_city
+
+    if any((subloc, iptc_city, iptc_state, iptc_country, iptc_cc)):
+        source: str | None = "iptc_xmp"
+    elif any((geo_city, geo_district, geo_state, geo_country, geo_cc)):
+        source = "exiftool_geo"
+    else:
+        source = None
+    return place, city, district, state, country, cc, source
+
+
 def _parse_gps_from_raw(raw_exif: dict[str, Any], raw_ffprobe: dict[str, Any]) -> tuple[float | None, float | None]:
     lat = _lookup_float(raw_exif, "GPSLatitude", "Composite:GPSLatitude", "EXIF:GPSLatitude")
     lon = _lookup_float(raw_exif, "GPSLongitude", "Composite:GPSLongitude", "EXIF:GPSLongitude")
@@ -371,6 +539,8 @@ def write_xmp_sidecar(
     ET.register_namespace("dc", "http://purl.org/dc/elements/1.1/")
     ET.register_namespace("xmp", "http://ns.adobe.com/xap/1.0/")
     ET.register_namespace("xmpMM", "http://ns.adobe.com/xap/1.0/mm/")
+    ET.register_namespace("iptcExt", "http://iptc.org/std/Iptc4xmpExt/2008-02-29/")
+    ET.register_namespace("photoshop", "http://ns.adobe.com/photoshop/1.0/")
     ET.register_namespace("exif", "http://ns.adobe.com/exif/1.0/")
     ET.register_namespace("mv", "https://mediavault.local/ns/1.0/")
 
@@ -399,6 +569,18 @@ def write_xmp_sidecar(
             ET.SubElement(desc, "{https://mediavault.local/ns/1.0/}Device").text = (
                 metadata.normalized_device
             )
+        if metadata.location_city:
+            ET.SubElement(desc, "{http://ns.adobe.com/photoshop/1.0/}City").text = (
+                metadata.location_city
+            )
+        if metadata.location_state:
+            ET.SubElement(desc, "{http://ns.adobe.com/photoshop/1.0/}State").text = (
+                metadata.location_state
+            )
+        if metadata.location_country:
+            ET.SubElement(desc, "{http://ns.adobe.com/photoshop/1.0/}Country").text = (
+                metadata.location_country
+            )
         ET.SubElement(desc, "{https://mediavault.local/ns/1.0/}DateConfidence").text = (
             metadata.date_confidence
         )
@@ -422,6 +604,9 @@ def write_xmp_sidecar(
             for tag in enrichment.tags:
                 ET.SubElement(bag, "{http://www.w3.org/1999/02/22-rdf-syntax-ns#}li").text = tag
         if enrichment.event_label:
+            ET.SubElement(desc, "{http://iptc.org/std/Iptc4xmpExt/2008-02-29/}Event").text = (
+                enrichment.event_label
+            )
             ET.SubElement(desc, "{https://mediavault.local/ns/1.0/}Event").text = (
                 enrichment.event_label
             )
@@ -472,23 +657,36 @@ class MediaMetadataExtractor(MetadataExtractor):
         batch = self.extract_batch([file_record])
         return batch.get(file_record.abs_path, MetadataRecord())
 
-    def extract_batch(self, file_records: list[FileRecord]) -> dict[str, MetadataRecord]:
+    def extract_batch(
+        self,
+        file_records: list[FileRecord],
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, MetadataRecord]:
         if not file_records:
             return {}
+        from src.core.threading_utils import JobCancelledError
 
         exif_map: dict[str, dict[str, Any]] = {}
         extractor_label = "pillow"
 
         if self._exiftool is not None:
             try:
-                exif_map = self._exiftool.read_metadata_batch([r.abs_path for r in file_records])
+                exif_map = self._exiftool.read_metadata_batch(
+                    [r.abs_path for r in file_records],
+                    cancel_event=cancel_event,
+                )
                 extractor_label = "exiftool"
+            except JobCancelledError:
+                raise
             except Exception as exc:
                 logger.warning("ExifTool batch failed; falling back to Pillow/ffprobe: %s", exc)
                 exif_map = {}
 
         results: dict[str, MetadataRecord] = {}
         for rec in file_records:
+            if cancel_event is not None and cancel_event.is_set():
+                raise JobCancelledError("Metadata extraction cancelled.")
             norm_key = os.path.normcase(os.path.abspath(rec.abs_path))
             raw_exif = dict(exif_map.get(norm_key, {}))
             raw_ffprobe: dict[str, Any] = {}
@@ -510,6 +708,7 @@ class MediaMetadataExtractor(MetadataExtractor):
                 raw_exif, raw_ffprobe
             )
             gps_lat, gps_lon = _parse_gps_from_raw(raw_exif, raw_ffprobe)
+            loc_place, loc_city, loc_district, loc_state, loc_country, loc_cc, loc_src = _parse_location(raw_exif)
             capture_date, date_source, date_confidence = resolve_capture_date(
                 file_name=rec.file_name,
                 raw_exif=raw_exif,
@@ -552,6 +751,13 @@ class MediaMetadataExtractor(MetadataExtractor):
                 frame_rate=fps,
                 gps_lat=gps_lat,
                 gps_lon=gps_lon,
+                location_place=loc_place,
+                location_city=loc_city,
+                location_district=loc_district,
+                location_state=loc_state,
+                location_country=loc_country,
+                location_country_code=loc_cc,
+                location_source=loc_src,
                 orientation=orient,
                 is_screenshot=is_shot,
                 screenshot_score=shot_score,
@@ -568,42 +774,110 @@ class MediaMetadataExtractor(MetadataExtractor):
         metadata: MetadataRecord | None,
         enrichment: EnrichmentResult | None = None,
         *,
-        embed_tags: bool = False,
+        embed_tags: bool = True,
         original_filename: str = "",
-        write_sidecar: bool = True,
+        write_sidecar: bool = False,
+        sidecar_for_raw: bool = True,
+        write_ai_xmp: bool = True,
     ) -> tuple[bool, Path | None, bool]:
-        """Write XMP ``PreservedFileName`` + metadata strictly on destination copies.
+        """Embed XMP ``PreservedFileName``, AI enrichment, and location on destination copies.
 
-        Falls back to writing an XMP sidecar if embedded write is requested while ExifTool
-        is unavailable or fails.
-
-        Returns:
-            Tuple ``(xmp_written, sidecar_path_or_none, modified_media_bytes)``.
+        Never alters ``EXIF:DateTimeOriginal``, ``CreateDate``, or ``MediaCreateDate``.
         """
+        ext = destination_path.suffix.lower()
+        force_sidecar_format = ext in _SIDECAR_ONLY_EXTENSIONS or (
+            sidecar_for_raw and ext in _RAW_EXTENSIONS
+        )
+        effective_ai = enrichment if write_ai_xmp else None
+
         written = False
         sidecar_path: Path | None = None
         modified_bytes = False
 
-        if embed_tags and self._exiftool is not None:
+        if embed_tags and not force_sidecar_format and self._exiftool is not None:
             tags: dict[str, str | list[str]] = {}
             if original_filename:
                 tags["XMP-xmpMM:PreservedFileName"] = original_filename
-            if enrichment is not None:
-                if enrichment.caption:
-                    tags["XMP:Description"] = enrichment.caption
-                if enrichment.tags:
-                    tags["XMP:Subject"] = list(enrichment.tags)
+            if metadata is not None:
+                if metadata.location_city:
+                    tags["XMP-photoshop:City"] = metadata.location_city
+                if metadata.location_state:
+                    tags["XMP-photoshop:State"] = metadata.location_state
+                if metadata.location_country:
+                    tags["XMP-photoshop:Country"] = metadata.location_country
+
+            # Build combined Windows Explorer human-readable description/title/keywords.
+            title_val = ""
+            comment_parts: list[str] = []
+            keywords: list[str] = []
+            if effective_ai is not None:
+                if effective_ai.caption:
+                    tags["XMP-dc:Description"] = effective_ai.caption
+                    comment_parts.append(effective_ai.caption)
+                if effective_ai.tags:
+                    tags["XMP-dc:Subject"] = list(effective_ai.tags)
+                    keywords.extend(t for t in effective_ai.tags if t)
+                if effective_ai.event_label:
+                    tags["XMP-iptcExt:Event"] = effective_ai.event_label
+                    title_val = effective_ai.event_label
+                if not title_val and effective_ai.caption:
+                    title_val = effective_ai.caption[:80]
+            if original_filename:
+                comment_parts.append(f"Original: {original_filename}")
+            comment_val = " | ".join(comment_parts)
+
+            if metadata is not None:
+                for extra in (
+                    metadata.location_city,
+                    metadata.location_state,
+                    metadata.location_country,
+                    metadata.normalized_device
+                    if metadata.normalized_device and metadata.normalized_device != "Unknown"
+                    else None,
+                ):
+                    if extra and extra not in keywords:
+                        keywords.append(extra)
+                if not title_val and metadata.location_city:
+                    title_val = metadata.location_city
+
+            # Mirror into Windows File Explorer native Properties -> Details (strictly NEVER altering dates!).
+            if ext in _WINDOWS_JPEG_TIFF_EXTS:
+                if title_val:
+                    tags["XMP-dc:Title"] = title_val
+                    tags["EXIF:XPTitle"] = title_val
+                if comment_val:
+                    tags["EXIF:XPComment"] = comment_val
+                    tags["EXIF:ImageDescription"] = comment_val
+                if keywords:
+                    tags["EXIF:XPKeywords"] = ";".join(keywords)
+                    tags["IPTC:Keywords"] = keywords
+
             if tags and self._exiftool.write_xmp_tags(destination_path, tags):
                 written = True
                 modified_bytes = True
 
-        # Always emit sidecar when explicitly requested, or as fallback if embed failed/unavailable.
-        if write_sidecar or (embed_tags and not written):
+            # Best-effort QuickTime/Windows Details tags for MP4/MOV without failing export.
+            if ext in _WINDOWS_VIDEO_EXTS:
+                vid_tags: dict[str, str | list[str]] = {}
+                if title_val:
+                    vid_tags["QuickTime:Title"] = title_val
+                if comment_val:
+                    vid_tags["QuickTime:Comment"] = comment_val
+                    vid_tags["QuickTime:Description"] = comment_val
+                if keywords:
+                    vid_tags["Keys:Keywords"] = keywords
+                    vid_tags["UserData:Keywords"] = ";".join(keywords)
+                if vid_tags and self._exiftool.write_xmp_tags(destination_path, vid_tags):
+                    written = True
+                    modified_bytes = True
+
+        need_sidecar = write_sidecar or force_sidecar_format or (embed_tags and not written)
+        if need_sidecar:
             try:
                 sidecar_path = write_xmp_sidecar(
                     destination_path,
                     metadata,
-                    enrichment,
+                    effective_ai,
                     original_filename=original_filename,
                 )
                 written = True
@@ -611,6 +885,12 @@ class MediaMetadataExtractor(MetadataExtractor):
                 logger.warning("Failed to write XMP sidecar for %s: %s", destination_path, exc)
 
         return written, sidecar_path, modified_bytes
+
+    def terminate_active(self) -> None:
+        if self._exiftool is not None:
+            self._exiftool.terminate_active()
+        if self._ffprobe is not None:
+            self._ffprobe.terminate_active()
 
     def close(self) -> None:
         if self._exiftool is not None:

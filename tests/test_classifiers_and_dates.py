@@ -160,3 +160,29 @@ def test_date_resolution_hierarchy_and_epoch_rejection() -> None:
     assert (dt4, src4, conf4) == (None, "none", "none")
     assert parse_metadata_datetime("1904:01:01 00:00:00") is None
     assert parse_date_from_filename("Screenshot_2024-09-12-13-45-01.png") is not None
+
+
+def test_windows_snipping_tool_datetime_and_device() -> None:
+    dt, src, conf = resolve_capture_date(
+        file_name="Screenshot 2026-12-24 185427.png",
+        raw_exif={},
+        raw_ffprobe={},
+        ctime_ns=0,
+        mtime_ns=0,
+    )
+    assert dt == "2026-12-24T18:54:27"
+    assert src == "filename"
+    assert conf == "medium"
+
+    dt_us, _, _ = resolve_capture_date(
+        file_name="Screenshot_2026-12-24_185427.png",
+        raw_exif={},
+        raw_ffprobe={},
+        ctime_ns=0,
+        mtime_ns=0,
+    )
+    assert dt_us == "2026-12-24T18:54:27"
+
+    _, _, dev, dev_src = detect_device(r"C:\Pictures\Screenshots\Screenshot 2026-12-24 185427.png", {}, {})
+    assert dev == "WindowsPC"
+    assert dev_src == "filename_pattern"

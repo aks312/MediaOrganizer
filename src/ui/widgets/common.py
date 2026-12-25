@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from src.core.database import DatabaseManager
-from src.ui.models import format_bytes
+from src.ui.models import format_bytes, format_location
 from src.ui.workers import ThumbnailLruCache, ThumbnailWorker
 
 
@@ -75,12 +75,14 @@ class JobControlBar(QWidget):
         row.addWidget(self.status_label, 1)
 
         self.pause_btn = QPushButton("Pause")
+        self.pause_btn.setToolTip("Pause the current background task safely between files.")
         self.pause_btn.setEnabled(False)
         self.pause_btn.clicked.connect(self.pause_clicked.emit)
         row.addWidget(self.pause_btn)
 
         self.cancel_btn = QPushButton("Cancel")
         self.cancel_btn.setObjectName("dangerBtn")
+        self.cancel_btn.setToolTip("Stop the current task right away and clean up temporary files.")
         self.cancel_btn.setEnabled(False)
         self.cancel_btn.clicked.connect(self.cancel_clicked.emit)
         row.addWidget(self.cancel_btn)
@@ -133,6 +135,7 @@ class PreviewPane(QFrame):
         self._db = db
         self._on_override_saved = on_override_saved
         self._thumb_cache = ThumbnailLruCache(max_items=cache_max_items)
+        self._active_thumb_workers: set[ThumbnailWorker] = set()
         self._active_path: str = ""
         self._active_file_id: int | None = None
 
@@ -162,12 +165,17 @@ class PreviewPane(QFrame):
         form.setSpacing(6)
 
         self._ov_shot = QCheckBox("Mark as Screenshot")
+        self._ov_shot.setToolTip("Treat this file as a screenshot so it goes into the Screenshots folder.")
         self._ov_junk = QCheckBox("Mark as Junk (exclude from export)")
+        self._ov_junk.setToolTip("Exclude this file from organized exports. Your original file is never deleted.")
         self._ov_device = QLineEdit()
         self._ov_device.setPlaceholderText("e.g., Apple iPhone 15 Pro")
+        self._ov_device.setToolTip("Override the camera or phone name used for naming and grouping.")
         self._ov_date = QLineEdit()
         self._ov_date.setPlaceholderText("YYYY-MM-DDTHH:MM:SS")
-        self._ov_save_btn = QPushButton("Save Override & Recalc Plan")
+        self._ov_date.setToolTip("Override the date used to sort this item into Year/Month folders.")
+        self._ov_save_btn = QPushButton("Save Override && Recalc Plan")
+        self._ov_save_btn.setToolTip("Save your edits to the catalog and update the planned export folder and filename.")
         self._ov_save_btn.setEnabled(False)
         self._ov_save_btn.clicked.connect(self._save_override)
 
@@ -214,7 +222,9 @@ class PreviewPane(QFrame):
             else:
                 self._image_label.setText("Loading preview...")
                 worker = ThumbnailWorker(abs_path, max_size=360)
+                self._active_thumb_workers.add(worker)
                 worker.signals.loaded.connect(self._on_thumbnail_loaded)
+                worker.signals.finished.connect(self._active_thumb_workers.discard)
                 self._pool.start(worker)
         elif category == "video":
             self._image_label.clear()
@@ -226,12 +236,15 @@ class PreviewPane(QFrame):
         lines = [
             f"File: {detail.get('file_name', '')}",
             f"Path: {abs_path}",
-            f"Size: {format_bytes(int(detail.get('file_size') or 0))}",
+            f"Size: {format_bytes(int(detail.get('file_size') or 0))}  (Copies: {int(detail.get('copy_count') or 1)})",
             f"Category: {category}",
             f"Capture Date: {detail.get('capture_date') or 'Unknown'}",
             f"Date Source: {detail.get('date_source') or 'none'} ({detail.get('date_confidence') or 'none'})",
             f"Device: {detail.get('normalized_device') or 'Unknown'} ({detail.get('device_source') or 'none'})",
         ]
+        loc_text = format_location(detail)
+        if loc_text:
+            lines.append(f"Location: {loc_text} ({detail.get('location_source') or 'unknown'})")
         if detail.get("planned_export_path"):
             lines.append(f"Planned Export: {detail['planned_export_path']}")
         if detail.get("export_bucket"):

@@ -44,7 +44,9 @@ These constraints are safety invariants. No feature, optimization, or refactor m
 - Primary storage uses **Windows Credential Manager** via the `keyring` library (`service="MediaVault"`, `username="gemini_api_key"`).
 - Users may also supply `GEMINI_API_KEY` via environment variable for headless/developer use (read-only, never persisted to disk automatically).
 - If Windows Credential Manager is unavailable in a restricted environment, the UI warns the user clearly before offering session-only (in-memory) storage rather than silently storing plaintext on disk.
-- Network calls occur **only** when the user explicitly triggers **AI Enrich** with a valid API key and consents to sending resized preview thumbnails/keyframes to the Gemini API. Scanning, deduplicating, metadata extraction, and exporting are 100% offline.
+- Network calls occur **only** when the user explicitly triggers **AI Enrich** with a valid API key.
+- **STRICT METADATA-ONLY AI PRIVACY RULE (Iteration 004):** MediaVault MUST **never** upload, encode, resize, or read photo or video file bytes when calling Gemini AI. `ai_enricher.py` sends **ONLY** text metadata already persisted in SQLite in compact batches (25–50 items/call). No photos or videos ever leave the user's PC.
+- Scanning, deduplicating, offline geolocation, metadata extraction, and exporting are 100% offline.
 
 ## 6. Subprocess & Input Safety
 

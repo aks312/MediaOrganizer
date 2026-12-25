@@ -67,6 +67,13 @@ class MetadataRecord:
     frame_rate: float | None = None
     gps_lat: float | None = None
     gps_lon: float | None = None
+    location_place: str | None = None
+    location_city: str | None = None
+    location_district: str | None = None
+    location_state: str | None = None
+    location_country: str | None = None
+    location_country_code: str | None = None
+    location_source: str | None = None
     orientation: str | None = None
     is_screenshot: bool = False
     screenshot_score: float = 0.0
@@ -88,6 +95,9 @@ class EnrichmentResult:
     event_label: str = ""
     scene_type: str = ""
     quality_notes: str = ""
+    normalized_device_ai: str = ""
+    is_screenshot_ai: bool | None = None
+    is_junk_ai: bool | None = None
     raw_response: dict[str, Any] = field(default_factory=dict)
     input_tokens: int = 0
     output_tokens: int = 0
@@ -160,9 +170,11 @@ class MetadataExtractor(ABC):
         metadata: MetadataRecord | None,
         enrichment: EnrichmentResult | None = None,
         *,
-        embed_tags: bool = False,
+        embed_tags: bool = True,
         original_filename: str = "",
-        write_sidecar: bool = True,
+        write_sidecar: bool = False,
+        sidecar_for_raw: bool = True,
+        write_ai_xmp: bool = True,
     ) -> bool:
         """Optionally write sidecar/embedded metadata strictly to a destination copy."""
         written, _sidecar, _modified = self.write_destination_metadata_ex(
@@ -172,6 +184,8 @@ class MetadataExtractor(ABC):
             embed_tags=embed_tags,
             original_filename=original_filename,
             write_sidecar=write_sidecar,
+            sidecar_for_raw=sidecar_for_raw,
+            write_ai_xmp=write_ai_xmp,
         )
         return written
 
@@ -181,12 +195,17 @@ class MetadataExtractor(ABC):
         metadata: MetadataRecord | None,
         enrichment: EnrichmentResult | None = None,
         *,
-        embed_tags: bool = False,
+        embed_tags: bool = True,
         original_filename: str = "",
-        write_sidecar: bool = True,
+        write_sidecar: bool = False,
+        sidecar_for_raw: bool = True,
+        write_ai_xmp: bool = True,
     ) -> tuple[bool, Path | None, bool]:
         """Write destination XMP metadata and report ``(ok, sidecar_path, modified_media_bytes)``."""
         return False, None, False
+
+    def terminate_active(self) -> None:  # noqa: B027
+        """Immediately kill any in-flight subprocesses owned by this extractor."""
 
     def close(self) -> None:  # noqa: B027
         """Release any persistent subprocesses or resources."""

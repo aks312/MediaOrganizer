@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import shutil
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -153,8 +154,11 @@ class SafeExporter:
         max_path_length: int = 255,
         max_filename_length: int = 120,
         persist_planned_paths: bool = True,
+        pause_controller: PauseController | None = None,
+        cancel_event: threading.Event | None = None,
+        progress_cb: Callable[[ProgressSnapshot], None] | None = None,
     ) -> list[ExportPlanItem]:
-        """Build a deterministic export plan without copying or mutating any files."""
+        """Build a deterministic export plan with cancel support and determinate progress."""
         dest_root = Path(to_display_path(destination_root))
         sources = [s["path"] for s in self._db.list_source_folders(enabled_only=True)]
         validate_destination_root(dest_root, sources)
@@ -163,6 +167,19 @@ class SafeExporter:
         naming_strategy = self._plugin.get_naming_strategy("template")
 
         files = self._db.fetch_non_junk_files()
+        total_files = len(files)
+        if progress_cb is not None:
+            progress_cb(
+                ProgressSnapshot(
+                    stage="plan",
+                    current=0,
+                    total=max(1, total_files),
+                    message=f"Loading metadata for {total_files:,} file(s)...",
+                )
+            )
+        if cancel_event is not None and cancel_event.is_set():
+            raise JobCancelledError("Export planning cancelled.")
+
         metadata_map = self._db.get_metadata_map([f.id for f in files if f.id is not None])
         enrichment_map = self._db.get_enrichment_map()
         dup_skip_ids = self._db.get_exact_duplicate_skip_ids() if skip_exact_duplicates else set()
@@ -194,7 +211,12 @@ class SafeExporter:
             ),
         )
 
-        for record in ordered_files:
+        for idx, record in enumerate(ordered_files, start=1):
+            if pause_controller is not None:
+                pause_controller.wait_if_paused(cancel_event)
+            elif cancel_event is not None and cancel_event.is_set():
+                raise JobCancelledError("Export planning cancelled.")
+
             fid = record.id or 0
             meta = metadata_map.get(fid)
             enrich = enrichment_map.get(record.blake3_hash) if record.blake3_hash else None
@@ -219,6 +241,16 @@ class SafeExporter:
                 )
                 if persist_planned_paths and fid:
                     planned_updates.append(("DUPLICATE_SKIP", "", fid))
+                if progress_cb is not None and (idx % 50 == 0 or idx == total_files):
+                    progress_cb(
+                        ProgressSnapshot(
+                            stage="plan",
+                            current=idx,
+                            total=total_files,
+                            message=f"Planning {idx:,} / {total_files:,} files...",
+                            current_path=record.abs_path,
+                        )
+                    )
                 continue
 
             rel_folder = folder_strategy.compute_relative_folder(record, meta, context, enrich)
@@ -275,10 +307,32 @@ class SafeExporter:
             )
             if persist_planned_paths and fid:
                 planned_updates.append((bucket_label, disp_dest, fid))
+            if progress_cb is not None and (idx % 50 == 0 or idx == total_files):
+                progress_cb(
+                    ProgressSnapshot(
+                        stage="plan",
+                        current=idx,
+                        total=total_files,
+                        message=f"Planning {idx:,} / {total_files:,} files...",
+                        current_path=disp_dest,
+                    )
+                )
 
         if persist_planned_paths and planned_updates:
-            self._db.update_planned_paths(planned_updates)
+            for start in range(0, len(planned_updates), 250):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise JobCancelledError("Export planning cancelled.")
+                self._db.update_planned_paths(planned_updates[start : start + 250])
 
+        if progress_cb is not None:
+            progress_cb(
+                ProgressSnapshot(
+                    stage="plan_done",
+                    current=max(1, total_files),
+                    total=max(1, total_files),
+                    message=f"Plan ready ({total_files:,} files evaluated)",
+                )
+            )
         return plan
 
     def _resolve_collision(
@@ -346,8 +400,11 @@ class SafeExporter:
         strategy_name: str,
         naming_template: str,
         dry_run: bool = True,
-        write_xmp_sidecars: bool = True,
-        embed_xmp_tags: bool = False,
+        write_xmp_sidecars: bool = False,
+        embed_xmp_tags: bool = True,
+        write_ai_xmp: bool = True,
+        sidecar_for_raw: bool = True,
+        resume_skip_verified: bool = True,
         preserve_timestamps: bool = True,
         use_capture_date_for_timestamps: bool = False,
         disk_space_margin_bytes: int = 64 * 1024 * 1024,
@@ -370,18 +427,30 @@ class SafeExporter:
         validate_destination_root(dest_root, sources)
 
         stale_cleaned = 0
+        verified_map: dict[str, tuple[str | None, int]] = {}
         if not dry_run:
             stale_cleaned = cleanup_stale_mvtmp(dest_root, source_paths=sources)
+            if resume_skip_verified:
+                verified_map = self._db.get_verified_exported_map(str(dest_root))
             required_bytes = sum(
                 item.source_size
                 for item in plan
                 if item.collision_action in {"copy", "rename_suffix"}
+                and not _is_already_verified_on_disk(item, verified_map)
             )
             check_destination_free_space(
                 dest_root,
                 required_bytes,
                 safety_margin_bytes=disk_space_margin_bytes,
             )
+
+        total_bytes = sum(
+            item.source_size
+            for item in plan
+            if item.collision_action in {"copy", "rename_suffix"}
+        )
+        bytes_done = 0
+        t_start = time.monotonic()
 
         run_id = self._db.create_export_run(
             strategy_name=strategy_name,
@@ -457,6 +526,32 @@ class SafeExporter:
                         )
                     continue
 
+                # Resumable export: skip destination files already verified in prior runs.
+                if (
+                    not dry_run
+                    and resume_skip_verified
+                    and _is_already_verified_on_disk(item, verified_map)
+                ):
+                    skipped += 1
+                    bytes_done += item.source_size
+                    self._db.record_export_item(
+                        export_run_id=run_id,
+                        file_id=item.file_id,
+                        source_path=item.source_path,
+                        destination_path=item.destination_path,
+                        collision_action="skip_verified_resume",
+                        status="skipped",
+                        source_hash=item.source_hash,
+                        dest_hash=item.source_hash,
+                        verified_copy_hash_match=True,
+                        error_message="Already copied and verified in a previous export run",
+                    )
+                    if progress_cb is not None and (idx % 10 == 0 or idx == total):
+                        _emit_export_progress(
+                            progress_cb, idx, total, copied, skipped, errors, bytes_done, total_bytes, t_start, item.destination_path
+                        )
+                    continue
+
                 dest_path = Path(item.destination_path)
                 temp_path = dest_path.with_name(dest_path.name + ".mvtmp")
                 xmp_written = False
@@ -486,7 +581,7 @@ class SafeExporter:
                     # Step 3: Atomic rename to final destination
                     os.replace(to_extended_path(temp_path), to_extended_path(dest_path))
 
-                    # Step 4: Write XMP PreservedFileName (embedded or sidecar) on destination only
+                    # Step 4: Write XMP PreservedFileName (+ AI summary/tags/event + location; dates untouched)
                     if write_xmp_sidecars or embed_xmp_tags:
                         orig_filename = Path(item.source_path).name
                         xmp_written, sidecar_path, modified_bytes = (
@@ -497,6 +592,8 @@ class SafeExporter:
                                 embed_tags=embed_xmp_tags,
                                 original_filename=orig_filename,
                                 write_sidecar=write_xmp_sidecars,
+                                sidecar_for_raw=sidecar_for_raw,
+                                write_ai_xmp=write_ai_xmp,
                             )
                         )
                         if modified_bytes:
@@ -527,6 +624,7 @@ class SafeExporter:
                                 )
 
                     copied += 1
+                    bytes_done += item.source_size
                     self._db.record_export_item(
                         export_run_id=run_id,
                         file_id=item.file_id,
@@ -566,15 +664,9 @@ class SafeExporter:
                         error_message=str(exc),
                     )
 
-                if progress_cb is not None and (idx % 5 == 0 or idx == total):
-                    progress_cb(
-                        ProgressSnapshot(
-                            stage="export",
-                            current=idx,
-                            total=total,
-                            message=f"Exported {copied}/{total} ({skipped} skipped, {errors} errors)",
-                            current_path=item.destination_path,
-                        )
+                if progress_cb is not None and (idx % 2 == 0 or idx == total):
+                    _emit_export_progress(
+                        progress_cb, idx, total, copied, skipped, errors, bytes_done, total_bytes, t_start, item.destination_path
                     )
 
         except JobCancelledError:
@@ -609,6 +701,60 @@ class SafeExporter:
             error_count=errors,
             stale_cleaned=stale_cleaned,
         )
+
+
+def _is_already_verified_on_disk(
+    item: ExportPlanItem, verified_map: dict[str, tuple[str | None, int]]
+) -> bool:
+    if not verified_map or not item.destination_path:
+        return False
+    norm = os.path.normcase(to_display_path(item.destination_path))
+    entry = verified_map.get(norm)
+    if entry is None:
+        return False
+    prev_hash, prev_size = entry
+    if item.source_hash and prev_hash and item.source_hash != prev_hash:
+        return False
+    if prev_size and item.source_size != prev_size:
+        return False
+    return os.path.exists(to_extended_path(item.destination_path))
+
+
+def _emit_export_progress(
+    progress_cb: Callable[[ProgressSnapshot], None],
+    current: int,
+    total: int,
+    copied: int,
+    skipped: int,
+    errors: int,
+    bytes_done: int,
+    bytes_total: int,
+    t_start: float,
+    current_path: str,
+) -> None:
+    elapsed = max(0.001, time.monotonic() - t_start)
+    speed_mbps = (bytes_done / (1024 * 1024)) / elapsed
+    remaining = max(0, bytes_total - bytes_done)
+    eta_sec = (remaining / (bytes_done / elapsed)) if bytes_done > 0 else None
+    eta_str = f" · ETA {int(eta_sec // 60)}m{int(eta_sec % 60):02d}s" if eta_sec is not None else ""
+    msg = (
+        f"Exported {copied:,} ({skipped:,} skipped, {errors:,} err) · "
+        f"{bytes_done / (1024**3):.2f}/{bytes_total / (1024**3):.2f} GiB · "
+        f"{speed_mbps:.1f} MiB/s{eta_str}"
+    )
+    progress_cb(
+        ProgressSnapshot(
+            stage="export",
+            current=current,
+            total=total,
+            message=msg,
+            current_path=current_path,
+            bytes_done=bytes_done,
+            bytes_total=bytes_total,
+            speed_mbps=speed_mbps,
+            eta_sec=eta_sec,
+        )
+    )
 
 
 def _safe_remove(path: Path) -> None:

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib
 import json
 import sys
 import tempfile
+import threading
 import traceback
 from pathlib import Path
 
@@ -15,7 +17,12 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 
 from src.core.config import SecretStore, load_config
 from src.core.database import DatabaseManager
-from src.core.logging_config import configure_logging, get_logger
+from src.core.logging_config import (
+    append_crash_traceback,
+    configure_logging,
+    enable_crash_handler,
+    get_logger,
+)
 from src.plugins.media.plugin import MediaDomainPlugin
 from src.ui.main_window import MainWindow
 from src.ui.theme import build_stylesheet
@@ -62,7 +69,7 @@ def run_self_test() -> int:
                 with db.read_connection() as conn:
                     row = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()
                     schema_version = int(row[0] or 0)
-                db_ok = schema_version >= 2
+                db_ok = schema_version >= 5
             finally:
                 db.close_all()
 
@@ -108,7 +115,7 @@ def run_self_test() -> int:
     return 0 if healthy else 1
 
 
-def _install_excepthook() -> None:
+def _install_excepthook(log_dir: Path) -> None:
     logger = get_logger("crash")
 
     def handle_exception(exc_type, exc_value, exc_tb) -> None:  # type: ignore[no-untyped-def]
@@ -117,15 +124,30 @@ def _install_excepthook() -> None:
             return
         formatted = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
         logger.critical("Unhandled exception:\n%s", formatted)
+        append_crash_traceback(log_dir, f"Unhandled main-thread {exc_type.__name__}", formatted)
         app = QApplication.instance()
         if app is not None:
-            QMessageBox.critical(
-                None,
-                "MediaVault Unexpected Error",
-                f"{exc_type.__name__}: {exc_value}\n\nDetails were saved to the MediaVault log file.",
-            )
+            with contextlib.suppress(Exception):
+                QMessageBox.critical(
+                    None,
+                    "MediaVault Unexpected Error",
+                    f"{exc_type.__name__}: {exc_value}\n\nDetails were saved to logs/crash.log.",
+                )
+
+    def handle_thread_exception(args: threading.ExceptHookArgs) -> None:
+        if args.exc_type is SystemExit:
+            return
+        formatted = "".join(
+            traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)
+        )
+        tname = getattr(args.thread, "name", "unknown")
+        logger.critical("Unhandled thread exception (%s):\n%s", tname, formatted)
+        append_crash_traceback(
+            log_dir, f"Unhandled thread ({tname}) {args.exc_type.__name__}", formatted
+        )
 
     sys.excepthook = handle_exception
+    threading.excepthook = handle_thread_exception
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -142,7 +164,8 @@ def main(argv: list[str] | None = None) -> int:
 
     config = load_config()
     configure_logging(config.log_dir)
-    _install_excepthook()
+    enable_crash_handler(config.log_dir)
+    _install_excepthook(config.log_dir)
 
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough

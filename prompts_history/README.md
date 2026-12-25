@@ -15,6 +15,9 @@ All user specifications and significant prompt iterations for **MediaVault** are
 | --- | --- | --- | --- |
 | 001 | [001_initial_specification.md](001_initial_specification.md) | 2026-12-24 | Initial MediaVault architecture, Phase 0 governance, tech stack, and modular plugin specification |
 | 002 | [002_audit_hardening_and_testing.md](002_audit_hardening_and_testing.md) | 2026-12-25 | Deep code audit, edge-case hardening, expanded pytest suite, and real PyInstaller `--self-test` build |
+| 003 | [003_ui_fixes_tree_preview_geolocation_reset.md](003_ui_fixes_tree_preview_geolocation_reset.md) | 2026-12-25 | Real-data bug fixes, lazy destination folder tree preview, ExifTool offline geolocation (schema v3), reset modes, and 180 GB scale hardening |
+| 004 | [004_stability_metadata_ai_tree_fix.md](004_stability_metadata_ai_tree_fix.md) | 2026-12-25 | Crash logging, worker GC/cancel fixes, flat folder tree fix, metadata-only batched Gemini AI, XMP export preservation, UI polish, and Android codenames |
+| 005 | [005_ai_actions_ux_polish_and_windows_tags.md](005_ai_actions_ux_polish_and_windows_tags.md) | 2026-12-25 | Smart AI skip & media-type counts, Review & Apply AI suggestions, Windows Explorer native tags, disabled button styling, and plain-English UX polish |
 
 ## Recording Rule
 

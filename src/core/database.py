@@ -224,9 +224,40 @@ CREATE TABLE IF NOT EXISTS ai_item_errors (
 );
 """
 
+_MIGRATION_V3 = """
+ALTER TABLE media_metadata ADD COLUMN location_place TEXT;
+ALTER TABLE media_metadata ADD COLUMN location_city TEXT;
+ALTER TABLE media_metadata ADD COLUMN location_district TEXT;
+ALTER TABLE media_metadata ADD COLUMN location_state TEXT;
+ALTER TABLE media_metadata ADD COLUMN location_country TEXT;
+ALTER TABLE media_metadata ADD COLUMN location_country_code TEXT;
+ALTER TABLE media_metadata ADD COLUMN location_source TEXT;
+CREATE INDEX IF NOT EXISTS idx_meta_location ON media_metadata(location_country, location_state, location_city);
+"""
+
+_MIGRATION_V4 = """
+ALTER TABLE ai_enrichment ADD COLUMN normalized_device_ai TEXT NOT NULL DEFAULT '';
+ALTER TABLE ai_enrichment ADD COLUMN is_screenshot_ai INTEGER;
+ALTER TABLE ai_enrichment ADD COLUMN is_junk_ai INTEGER;
+
+CREATE TABLE IF NOT EXISTS ai_tags (
+    blake3_hash TEXT NOT NULL REFERENCES ai_enrichment(blake3_hash) ON DELETE CASCADE,
+    tag TEXT NOT NULL,
+    PRIMARY KEY (blake3_hash, tag)
+);
+CREATE INDEX IF NOT EXISTS idx_ai_tags_tag ON ai_tags(tag);
+"""
+
+_MIGRATION_V5 = """
+ALTER TABLE ai_enrichment ADD COLUMN suggestions_applied INTEGER NOT NULL DEFAULT 0;
+"""
+
 _MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "Initial MediaVault schema (WAL, core catalog, dedup, AI, export)", _MIGRATION_V1),
     (2, "Hardening v2: planned export columns, post-XMP hash audit, scan & AI error tables", _MIGRATION_V2),
+    (3, "Geolocation v3: offline ExifTool/IPTC location columns and location index", _MIGRATION_V3),
+    (4, "Metadata-only AI v4: normalized ai_tags table and AI refinement columns", _MIGRATION_V4),
+    (5, "AI workflow v5: suggestions_applied flag for Review & Apply suggestions", _MIGRATION_V5),
 ]
 
 
@@ -584,17 +615,23 @@ class DatabaseManager:
         include_junk: bool = False,
         only_screenshots: bool = False,
         only_duplicates: bool = False,
+        only_unique: bool = True,
         device: str = "",
         limit: int = 5000,
         offset: int = 0,
     ) -> list[dict[str, Any]]:
-        """Query lightweight joined catalog rows (excludes heavy raw JSON blobs)."""
+        """Query lightweight joined catalog rows (excludes heavy raw JSON blobs).
+
+        Defaults to ``only_unique=True`` so duplicate occurrences collapse onto their
+        primary/keeper row with a ``copy_count`` badge.
+        """
         where_sql, params = self._build_catalog_where(
             search=search,
             category=category,
             include_junk=include_junk,
             only_screenshots=only_screenshots,
             only_duplicates=only_duplicates,
+            only_unique=only_unique,
             device=device,
         )
         sql = f"""
@@ -603,10 +640,18 @@ class DatabaseManager:
                 f.file_type, f.category, f.file_size, f.mtime_ns, f.ctime_ns, f.atime_ns,
                 f.is_junk, f.junk_reason, f.blake3_hash, f.pair_group_id,
                 f.export_bucket, f.planned_export_path,
+                COALESCE(
+                    (SELECT COUNT(*) FROM files f2
+                     WHERE f2.is_junk = 0 AND f2.blake3_hash IS NOT NULL AND f2.blake3_hash = f.blake3_hash),
+                    1
+                ) AS copy_count,
                 m.capture_date, m.date_source, m.date_confidence,
                 m.camera_make, m.camera_model, m.normalized_device,
                 m.width, m.height, m.duration_sec, m.video_codec, m.audio_codec,
-                m.frame_rate, m.gps_lat, m.gps_lon, m.is_screenshot, m.screenshot_score,
+                m.frame_rate, m.gps_lat, m.gps_lon,
+                m.location_place, m.location_city, m.location_district,
+                m.location_state, m.location_country, m.location_country_code, m.location_source,
+                m.is_screenshot, m.screenshot_score,
                 m.phash, m.dhash, m.extractor_used,
                 ai.caption AS ai_caption, ai.tags_json AS ai_tags_json,
                 ai.category AS ai_category, ai.event_label AS ai_event_label,
@@ -630,6 +675,7 @@ class DatabaseManager:
         include_junk: bool = False,
         only_screenshots: bool = False,
         only_duplicates: bool = False,
+        only_unique: bool = True,
         device: str = "",
     ) -> int:
         """Return total matching row count for paginated catalog browsing."""
@@ -639,6 +685,7 @@ class DatabaseManager:
             include_junk=include_junk,
             only_screenshots=only_screenshots,
             only_duplicates=only_duplicates,
+            only_unique=only_unique,
             device=device,
         )
         sql = f"""
@@ -653,17 +700,24 @@ class DatabaseManager:
             return int(row["cnt"] or 0)
 
     def get_file_detail(self, file_id: int) -> dict[str, Any] | None:
-        """Fetch full detail record (including raw metadata JSON) on demand for one row."""
+        """Fetch full detail record (including raw metadata JSON & copy count) on demand."""
         with self.read_connection() as conn:
             row = conn.execute(
                 """
                 SELECT
                     f.*,
+                    COALESCE(
+                        (SELECT COUNT(*) FROM files f2
+                         WHERE f2.is_junk = 0 AND f2.blake3_hash IS NOT NULL AND f2.blake3_hash = f.blake3_hash),
+                        1
+                    ) AS copy_count,
                     m.capture_date, m.date_source, m.date_confidence,
                     m.camera_make, m.camera_model, m.normalized_device, m.device_source,
                     m.width, m.height, m.duration_sec, m.video_codec, m.audio_codec,
-                    m.frame_rate, m.gps_lat, m.gps_lon, m.orientation,
-                    m.is_screenshot, m.screenshot_score, m.screenshot_signals_json,
+                    m.frame_rate, m.gps_lat, m.gps_lon,
+                    m.location_place, m.location_city, m.location_district,
+                    m.location_state, m.location_country, m.location_country_code, m.location_source,
+                    m.orientation, m.is_screenshot, m.screenshot_score, m.screenshot_signals_json,
                     m.phash, m.dhash, m.raw_exif_json, m.raw_ffprobe_json, m.extractor_used,
                     ai.caption AS ai_caption, ai.tags_json AS ai_tags_json,
                     ai.category AS ai_category, ai.event_label AS ai_event_label,
@@ -685,6 +739,7 @@ class DatabaseManager:
         include_junk: bool,
         only_screenshots: bool,
         only_duplicates: bool,
+        only_unique: bool,
         device: str,
     ) -> tuple[str, list[Any]]:
         clauses = ["1=1"]
@@ -698,6 +753,16 @@ class DatabaseManager:
             clauses.append("COALESCE(m.is_screenshot, 0) = 1")
         if only_duplicates:
             clauses.append("EXISTS (SELECT 1 FROM dedup_members dm WHERE dm.file_id = f.id)")
+        elif only_unique:
+            clauses.append(
+                """
+                NOT EXISTS (
+                    SELECT 1 FROM dedup_members dm
+                    JOIN dedup_groups dg ON dg.id = dm.group_id
+                    WHERE dm.file_id = f.id AND dg.group_type = 'exact' AND dm.is_keeper = 0
+                )
+                """
+            )
         if device and device.lower() != "all":
             clauses.append("COALESCE(m.normalized_device, 'Unknown') = ?")
             params.append(device)
@@ -705,9 +770,11 @@ class DatabaseManager:
             like = f"%{search.strip()}%"
             clauses.append(
                 "(f.file_name LIKE ? OR f.abs_path LIKE ? OR COALESCE(m.normalized_device,'') LIKE ? "
+                "OR COALESCE(m.location_place,'') LIKE ? OR COALESCE(m.location_city,'') LIKE ? "
+                "OR COALESCE(m.location_state,'') LIKE ? OR COALESCE(m.location_country,'') LIKE ? "
                 "OR COALESCE(ai.caption,'') LIKE ? OR COALESCE(ai.tags_json,'') LIKE ?)"
             )
-            params.extend([like, like, like, like, like])
+            params.extend([like] * 9)
         return " AND ".join(clauses), params
 
     def apply_manual_override(
@@ -849,10 +916,13 @@ class DatabaseManager:
                     file_id, capture_date, date_source, date_confidence,
                     camera_make, camera_model, normalized_device, device_source,
                     width, height, duration_sec, video_codec, audio_codec, frame_rate,
-                    gps_lat, gps_lon, orientation, is_screenshot, screenshot_score,
+                    gps_lat, gps_lon,
+                    location_place, location_city, location_district,
+                    location_state, location_country, location_country_code, location_source,
+                    orientation, is_screenshot, screenshot_score,
                     screenshot_signals_json, raw_exif_json, raw_ffprobe_json,
                     extractor_used, extracted_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(file_id) DO UPDATE SET
                     capture_date = excluded.capture_date,
                     date_source = excluded.date_source,
@@ -869,6 +939,13 @@ class DatabaseManager:
                     frame_rate = excluded.frame_rate,
                     gps_lat = excluded.gps_lat,
                     gps_lon = excluded.gps_lon,
+                    location_place = excluded.location_place,
+                    location_city = excluded.location_city,
+                    location_district = excluded.location_district,
+                    location_state = excluded.location_state,
+                    location_country = excluded.location_country,
+                    location_country_code = excluded.location_country_code,
+                    location_source = excluded.location_source,
                     orientation = excluded.orientation,
                     is_screenshot = excluded.is_screenshot,
                     screenshot_score = excluded.screenshot_score,
@@ -896,6 +973,13 @@ class DatabaseManager:
                         m.frame_rate,
                         m.gps_lat,
                         m.gps_lon,
+                        m.location_place,
+                        m.location_city,
+                        m.location_district,
+                        m.location_state,
+                        m.location_country,
+                        m.location_country_code,
+                        m.location_source,
                         m.orientation,
                         int(m.is_screenshot),
                         float(m.screenshot_score),
@@ -1067,6 +1151,15 @@ class DatabaseManager:
                     event_label=str(r["event_label"]),
                     scene_type=str(r["scene_type"]),
                     quality_notes=str(r["quality_notes"]),
+                    normalized_device_ai=str(r["normalized_device_ai"] or "")
+                    if "normalized_device_ai" in r.keys()  # noqa: SIM118
+                    else "",
+                    is_screenshot_ai=bool(r["is_screenshot_ai"])
+                    if "is_screenshot_ai" in r.keys() and r["is_screenshot_ai"] is not None  # noqa: SIM118
+                    else None,
+                    is_junk_ai=bool(r["is_junk_ai"])
+                    if "is_junk_ai" in r.keys() and r["is_junk_ai"] is not None  # noqa: SIM118
+                    else None,
                     raw_response=json.loads(r["raw_response_json"] or "{}"),
                     input_tokens=int(r["input_tokens"]),
                     output_tokens=int(r["output_tokens"]),
@@ -1075,15 +1168,16 @@ class DatabaseManager:
             }
 
     def upsert_enrichment(self, result: EnrichmentResult) -> None:
-        """Persist a single content-addressed AI enrichment record."""
+        """Persist a single content-addressed AI enrichment record plus normalized ``ai_tags``."""
         with self.transaction() as conn:
             conn.execute(
                 """
                 INSERT INTO ai_enrichment(
                     blake3_hash, model_name, caption, tags_json, category,
-                    event_label, scene_type, quality_notes, raw_response_json,
-                    input_tokens, output_tokens, enriched_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    event_label, scene_type, quality_notes,
+                    normalized_device_ai, is_screenshot_ai, is_junk_ai,
+                    raw_response_json, input_tokens, output_tokens, enriched_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(blake3_hash) DO UPDATE SET
                     model_name = excluded.model_name,
                     caption = excluded.caption,
@@ -1092,6 +1186,9 @@ class DatabaseManager:
                     event_label = excluded.event_label,
                     scene_type = excluded.scene_type,
                     quality_notes = excluded.quality_notes,
+                    normalized_device_ai = excluded.normalized_device_ai,
+                    is_screenshot_ai = excluded.is_screenshot_ai,
+                    is_junk_ai = excluded.is_junk_ai,
                     raw_response_json = excluded.raw_response_json,
                     input_tokens = excluded.input_tokens,
                     output_tokens = excluded.output_tokens,
@@ -1106,21 +1203,56 @@ class DatabaseManager:
                     result.event_label,
                     result.scene_type,
                     result.quality_notes,
+                    result.normalized_device_ai,
+                    None if result.is_screenshot_ai is None else int(result.is_screenshot_ai),
+                    None if result.is_junk_ai is None else int(result.is_junk_ai),
                     json.dumps(result.raw_response, ensure_ascii=False, default=str),
                     result.input_tokens,
                     result.output_tokens,
                     utc_now_iso(),
                 ),
             )
+            conn.execute("DELETE FROM ai_tags WHERE blake3_hash = ?", (result.blake3_hash,))
+            clean_tags = sorted({t.strip().lower() for t in result.tags if t.strip()})
+            if clean_tags:
+                conn.executemany(
+                    "INSERT OR IGNORE INTO ai_tags(blake3_hash, tag) VALUES (?, ?)",
+                    [(result.blake3_hash, tag) for tag in clean_tags],
+                )
+
+    def get_ai_tags(self, blake3_hash: str) -> list[str]:
+        """Return normalized keywords stored in ``ai_tags`` for a content hash."""
+        with self.read_connection() as conn:
+            rows = conn.execute(
+                "SELECT tag FROM ai_tags WHERE blake3_hash = ? ORDER BY tag ASC",
+                (blake3_hash,),
+            ).fetchall()
+            return [str(r["tag"]) for r in rows]
 
     def list_ai_enrichments(self, limit: int = 500) -> list[dict[str, Any]]:
-        """List stored AI enrichment entries joined with a representative filename."""
+        """List stored AI enrichment entries joined with their primary source filename & path."""
         with self.read_connection() as conn:
             rows = conn.execute(
                 """
                 SELECT ai.*,
-                       (SELECT f.file_name FROM files f WHERE f.blake3_hash = ai.blake3_hash AND f.is_junk = 0 LIMIT 1) AS sample_file,
-                       (SELECT f.abs_path FROM files f WHERE f.blake3_hash = ai.blake3_hash AND f.is_junk = 0 LIMIT 1) AS sample_path
+                       COALESCE(
+                           (SELECT f.file_name FROM files f
+                            WHERE f.blake3_hash = ai.blake3_hash
+                            ORDER BY f.is_junk ASC, f.id ASC LIMIT 1),
+                           (SELECT f.file_name FROM files f
+                            WHERE ai.blake3_hash = ('file:' || f.id)
+                            LIMIT 1),
+                           ''
+                       ) AS sample_file,
+                       COALESCE(
+                           (SELECT f.abs_path FROM files f
+                            WHERE f.blake3_hash = ai.blake3_hash
+                            ORDER BY f.is_junk ASC, f.id ASC LIMIT 1),
+                           (SELECT f.abs_path FROM files f
+                            WHERE ai.blake3_hash = ('file:' || f.id)
+                            LIMIT 1),
+                           ''
+                       ) AS sample_path
                 FROM ai_enrichment ai
                 ORDER BY ai.enriched_at DESC
                 LIMIT ?
@@ -1128,6 +1260,96 @@ class DatabaseManager:
                 (limit,),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def get_ai_failed_hashes(self) -> set[str]:
+        """Return hashes currently recorded in ``ai_item_errors`` without a successful row."""
+        with self.read_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT e.blake3_hash FROM ai_item_errors e
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM ai_enrichment a WHERE a.blake3_hash = e.blake3_hash
+                )
+                """
+            ).fetchall()
+            return {str(r["blake3_hash"]) for r in rows}
+
+    def get_ai_stats(self) -> dict[str, int]:
+        """Return strictly successfully-enriched media-type counts (never counting errors)."""
+        with self.read_connection() as conn:
+            # Canonical unique non-junk media items (keepers only for exact dup groups).
+            unique_rows = conn.execute(
+                """
+                SELECT f.id, f.category, f.blake3_hash,
+                       COALESCE(m.is_screenshot, 0) AS is_screenshot,
+                       CASE WHEN ai.blake3_hash IS NOT NULL THEN 1 ELSE 0 END AS is_enriched
+                FROM files f
+                LEFT JOIN media_metadata m ON m.file_id = f.id
+                LEFT JOIN ai_enrichment ai ON ai.blake3_hash = f.blake3_hash
+                WHERE f.is_junk = 0
+                  AND f.category IN ('photo', 'video', 'raw')
+                  AND NOT EXISTS (
+                      SELECT 1 FROM dedup_members dm
+                      JOIN dedup_groups dg ON dg.id = dm.group_id
+                      WHERE dm.file_id = f.id AND dg.group_type = 'exact' AND dm.is_keeper = 0
+                  )
+                """
+            ).fetchall()
+
+            total_enriched = 0
+            photos_enr = 0
+            videos_enr = 0
+            raw_enr = 0
+            shots_enr = 0
+            remaining = 0
+            seen_hashes: set[str] = set()
+
+            for r in unique_rows:
+                h = r["blake3_hash"]
+                if h:
+                    if str(h) in seen_hashes:
+                        continue
+                    seen_hashes.add(str(h))
+                if int(r["is_enriched"]):
+                    total_enriched += 1
+                    if int(r["is_screenshot"]):
+                        shots_enr += 1
+                    elif r["category"] == "photo":
+                        photos_enr += 1
+                    elif r["category"] == "video":
+                        videos_enr += 1
+                    elif r["category"] == "raw":
+                        raw_enr += 1
+                else:
+                    remaining += 1
+
+            failed_row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM ai_item_errors e
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM ai_enrichment a WHERE a.blake3_hash = e.blake3_hash
+                )
+                """
+            ).fetchone()
+            return {
+                "total_enriched": total_enriched,
+                "photos_enriched": photos_enr,
+                "videos_enriched": videos_enr,
+                "raw_enriched": raw_enr,
+                "screenshots_enriched": shots_enr,
+                "remaining": remaining,
+                "failed_count": int(failed_row["cnt"] or 0),
+            }
+
+    def mark_ai_suggestions_applied(self, blake3_hashes: list[str]) -> None:
+        """Flag AI suggestion rows as reviewed/applied so they are not repeatedly prompted."""
+        if not blake3_hashes:
+            return
+        with self.transaction() as conn:
+            conn.executemany(
+                "UPDATE ai_enrichment SET suggestions_applied = 1 WHERE blake3_hash = ?",
+                [(h,) for h in blake3_hashes],
+            )
 
     # ------------------------------------------------------------------
     # Export Runs & Audit Items
@@ -1252,11 +1474,83 @@ class DatabaseManager:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def get_verified_exported_map(self, destination_root: str) -> dict[str, tuple[str | None, int]]:
+        """Return ``{norm_dest_path: (source_hash, dest_size)}`` for resumable exports."""
+        import os
+
+        with self.read_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT ei.destination_path, ei.source_hash, f.file_size
+                FROM export_items ei
+                JOIN export_runs er ON er.id = ei.export_run_id
+                LEFT JOIN files f ON f.id = ei.file_id
+                WHERE er.is_dry_run = 0
+                  AND ei.status = 'copied'
+                  AND ei.verified_copy_hash_match = 1
+                  AND er.destination_root = ?
+                ORDER BY ei.id DESC
+                """,
+                (destination_root,),
+            ).fetchall()
+            result: dict[str, tuple[str | None, int]] = {}
+            for r in rows:
+                norm = os.path.normcase(str(r["destination_path"]))
+                if norm not in result:
+                    result[norm] = (r["source_hash"], int(r["file_size"] or 0))
+            return result
+
+    def clear_export_plans(self) -> None:
+        """Clear export runs, audit items, and planned paths while preserving catalog & AI cache."""
+        with self.transaction() as conn:
+            conn.execute("DELETE FROM export_items;")
+            conn.execute("DELETE FROM export_runs;")
+            conn.execute("UPDATE files SET export_bucket = '', planned_export_path = '';")
+
+    def clear_catalog(self, *, keep_ai_cache: bool = True) -> None:
+        """Wipe catalog, metadata, dedup groups, scan history, and export logs, then VACUUM."""
+        with self.transaction() as conn:
+            conn.execute("DELETE FROM export_items;")
+            conn.execute("DELETE FROM export_runs;")
+            conn.execute("DELETE FROM dedup_members;")
+            conn.execute("DELETE FROM dedup_groups;")
+            conn.execute("DELETE FROM media_metadata;")
+            conn.execute("DELETE FROM files;")
+            conn.execute("DELETE FROM scan_errors;")
+            conn.execute("DELETE FROM scan_sessions;")
+            conn.execute("DELETE FROM ai_item_errors;")
+            if not keep_ai_cache:
+                conn.execute("DELETE FROM ai_tags;")
+                conn.execute("DELETE FROM ai_enrichment;")
+            conn.execute("UPDATE source_folders SET last_scanned_at = NULL;")
+        self.vacuum_and_checkpoint()
+
+    def factory_reset(self) -> None:
+        """Clear all database tables (including source folders & settings) and VACUUM."""
+        with self.transaction() as conn:
+            for tbl in (
+                "export_items",
+                "export_runs",
+                "dedup_members",
+                "dedup_groups",
+                "media_metadata",
+                "files",
+                "scan_errors",
+                "scan_sessions",
+                "ai_item_errors",
+                "ai_tags",
+                "ai_enrichment",
+                "source_folders",
+                "app_settings",
+            ):
+                conn.execute(f"DELETE FROM {tbl};")
+        self.vacuum_and_checkpoint()
+
     # ------------------------------------------------------------------
     # Dashboard Stats & CSV Export
     # ------------------------------------------------------------------
     def get_dashboard_stats(self) -> dict[str, Any]:
-        """Return aggregate KPI counts for the Dashboard view."""
+        """Return aggregate KPI counts including unique exportable vs total scanned metrics."""
         with self.read_connection() as conn:
             totals = conn.execute(
                 """
@@ -1276,7 +1570,8 @@ class DatabaseManager:
                 SELECT
                     COUNT(*) AS meta_count,
                     SUM(CASE WHEN is_screenshot = 1 THEN 1 ELSE 0 END) AS screenshot_count,
-                    SUM(CASE WHEN phash IS NOT NULL THEN 1 ELSE 0 END) AS phash_count
+                    SUM(CASE WHEN phash IS NOT NULL THEN 1 ELSE 0 END) AS phash_count,
+                    SUM(CASE WHEN location_city IS NOT NULL AND location_city != '' THEN 1 ELSE 0 END) AS geolocated_count
                 FROM media_metadata
                 """
             ).fetchone()
@@ -1289,32 +1584,55 @@ class DatabaseManager:
                 FROM dedup_groups
                 """
             ).fetchone()
+            dup_counts = conn.execute(
+                """
+                SELECT COUNT(*) AS dup_copy_count
+                FROM dedup_members dm
+                JOIN dedup_groups dg ON dg.id = dm.group_id
+                WHERE dg.group_type = 'exact' AND dm.is_keeper = 0
+                """
+            ).fetchone()
             ai = conn.execute(
                 "SELECT COUNT(*) AS ai_count, COALESCE(SUM(input_tokens + output_tokens), 0) AS ai_tokens FROM ai_enrichment"
             ).fetchone()
             sources = conn.execute("SELECT COUNT(*) AS cnt FROM source_folders WHERE enabled = 1").fetchone()
+
+            media_count = int(totals["media_count"] or 0)
+            total_bytes = int(totals["total_bytes"] or 0)
+            reclaimable = int(dedup["exact_reclaimable"] or 0)
+            dup_copies = int(dup_counts["dup_copy_count"] or 0)
+
             return {
                 "sources_count": int(sources["cnt"] or 0),
                 "total_files": int(totals["total_rows"] or 0),
-                "media_count": int(totals["media_count"] or 0),
+                "media_count": media_count,
+                "unique_media_count": max(0, media_count - dup_copies),
+                "dup_copy_count": dup_copies,
                 "junk_count": int(totals["junk_count"] or 0),
                 "photo_count": int(totals["photo_count"] or 0),
                 "video_count": int(totals["video_count"] or 0),
                 "raw_count": int(totals["raw_count"] or 0),
-                "total_bytes": int(totals["total_bytes"] or 0),
+                "total_bytes": total_bytes,
+                "unique_bytes": max(0, total_bytes - reclaimable),
                 "meta_count": int(meta["meta_count"] or 0),
                 "screenshot_count": int(meta["screenshot_count"] or 0),
                 "phash_count": int(meta["phash_count"] or 0),
+                "geolocated_count": int(meta["geolocated_count"] or 0),
                 "exact_groups": int(dedup["exact_groups"] or 0),
-                "exact_reclaimable": int(dedup["exact_reclaimable"] or 0),
+                "exact_reclaimable": reclaimable,
                 "near_groups": int(dedup["near_groups"] or 0),
                 "ai_count": int(ai["ai_count"] or 0),
                 "ai_tokens": int(ai["ai_tokens"] or 0),
             }
 
-    def export_catalog_csv(self, output_path: Path) -> int:
-        """Export the full catalog to a UTF-8 CSV report outside source folders."""
-        rows = self.query_catalog(include_junk=True, limit=1_000_000, offset=0)
+    def export_catalog_csv(self, output_path: Path, *, only_unique: bool = False) -> int:
+        """Export the catalog (including resolved location columns) to a UTF-8 CSV report."""
+        rows = self.query_catalog(
+            include_junk=not only_unique,
+            only_unique=only_unique,
+            limit=1_000_000,
+            offset=0,
+        )
         if not rows:
             output_path.write_text("", encoding="utf-8")
             return 0
@@ -1380,6 +1698,13 @@ def row_to_metadata_record(row: sqlite3.Row) -> MetadataRecord:
         frame_rate=float(row["frame_rate"]) if row["frame_rate"] is not None else None,
         gps_lat=float(row["gps_lat"]) if row["gps_lat"] is not None else None,
         gps_lon=float(row["gps_lon"]) if row["gps_lon"] is not None else None,
+        location_place=row["location_place"] if "location_place" in row.keys() else None,  # noqa: SIM118
+        location_city=row["location_city"] if "location_city" in row.keys() else None,  # noqa: SIM118
+        location_district=row["location_district"] if "location_district" in row.keys() else None,  # noqa: SIM118
+        location_state=row["location_state"] if "location_state" in row.keys() else None,  # noqa: SIM118
+        location_country=row["location_country"] if "location_country" in row.keys() else None,  # noqa: SIM118
+        location_country_code=row["location_country_code"] if "location_country_code" in row.keys() else None,  # noqa: SIM118
+        location_source=row["location_source"] if "location_source" in row.keys() else None,  # noqa: SIM118
         orientation=row["orientation"],
         is_screenshot=bool(row["is_screenshot"]),
         screenshot_score=float(row["screenshot_score"] or 0.0),

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import threading
 from collections.abc import Callable
 from typing import Any
 
@@ -25,7 +24,7 @@ from PySide6.QtWidgets import (
 from src.core.config import AppConfig, SecretStore
 from src.core.database import DatabaseManager
 from src.core.logging_config import get_logger
-from src.core.threading_utils import PauseController, ProgressSnapshot
+from src.core.threading_utils import CancellationToken, PauseController, ProgressSnapshot
 from src.plugins.media.plugin import MediaDomainPlugin
 from src.ui.theme import build_stylesheet, resolve_theme_mode
 from src.ui.views.ai_view import AiEnrichView
@@ -74,10 +73,12 @@ class MainWindow(QMainWindow):
         self._thumb_pool = QThreadPool(self)
         self._thumb_pool.setMaxThreadCount(2)
 
-        self._active_cancel: threading.Event | None = None
+        self._active_workers: set[TaskWorker] = set()
+        self._active_cancel: CancellationToken | None = None
         self._active_pause: PauseController | None = None
         self._active_bar: JobControlBar | None = None
         self._job_running = False
+        self._job_cancelled = False
         self._closing = False
 
         self.setWindowTitle("MediaVault — Local Media Organizer & Deduplicator")
@@ -135,6 +136,7 @@ class MainWindow(QMainWindow):
             self._toggle_pause,
             self._cancel_job,
             self._refresh_all,
+            on_open_reset=lambda: self._navigate(7),
         )
         self._catalog = CatalogView(
             self._db,
@@ -159,6 +161,7 @@ class MainWindow(QMainWindow):
             self._toggle_pause,
             self._cancel_job,
             self._refresh_all,
+            plugin=self._plugin,
         )
         self._export = ExportView(
             self._db,
@@ -176,6 +179,9 @@ class MainWindow(QMainWindow):
             self._secrets,
             self.apply_theme,
             self._refresh_all,
+            db=self._db,
+            is_job_running=lambda: self._job_running,
+            on_data_reset=self._on_data_reset,
         )
 
         for view in (
@@ -227,6 +233,12 @@ class MainWindow(QMainWindow):
         elif index == 7:
             self._settings.refresh()
 
+    def _on_data_reset(self, _factory: bool) -> None:
+        self._export.clear_plan()
+        self._catalog._preview.clear_cache()
+        self._catalog._preview.show_record(None)
+        self._refresh_all()
+
     def _refresh_all(self) -> None:
         self._dashboard.refresh()
         self._scan.refresh()
@@ -246,7 +258,7 @@ class MainWindow(QMainWindow):
     def _start_job(
         self,
         title: str,
-        fn: Callable[[PauseController, threading.Event, Callable[[ProgressSnapshot], None]], Any],
+        fn: Callable[[PauseController, CancellationToken, Callable[[ProgressSnapshot], None]], Any],
         bar: JobControlBar,
         on_done: Callable[[object], None],
     ) -> None:
@@ -259,21 +271,25 @@ class MainWindow(QMainWindow):
             return
 
         pause = PauseController()
-        cancel = threading.Event()
+        cancel = CancellationToken()
         self._active_pause = pause
         self._active_cancel = cancel
         self._active_bar = bar
+        self._job_cancelled = False
         self._set_views_busy(True)
         bar.set_running(True, paused=False)
-        bar.update_progress(0, 0, f"Starting {title}...")
+        bar.update_progress(0, 100, f"Starting {title}...")
         self.statusBar().showMessage(f"Running: {title}...")
         logger.info("Started background job: %s", title)
 
         worker = TaskWorker(fn, pause, cancel)
+        # Retain strong reference until main-thread finished slot completes (prevents Qt GC crash).
+        self._active_workers.add(worker)
         worker.signals.progress.connect(self._on_job_progress)
+        worker.signals.cancelled.connect(lambda: self._on_job_cancelled(title))
         worker.signals.result.connect(lambda res: self._on_job_result(title, res, on_done))
         worker.signals.error.connect(lambda err: self._on_job_error(title, err))
-        worker.signals.finished.connect(lambda: self._on_job_finished(title))
+        worker.signals.finished.connect(lambda w=worker: self._on_job_finished(title, w))
         self._pool.start(worker)
 
     def _toggle_pause(self) -> None:
@@ -285,10 +301,19 @@ class MainWindow(QMainWindow):
 
     def _cancel_job(self) -> None:
         if self._active_cancel is not None:
-            self._active_cancel.set()
+            self._job_cancelled = True
+            self._active_cancel.cancel()
             if self._active_pause is not None:
                 self._active_pause.resume()
+            if self._active_bar is not None:
+                self._active_bar.status_label.setText("Cancelling...")
             self.statusBar().showMessage("Cancelling current job...")
+
+    def _on_job_cancelled(self, title: str) -> None:
+        self._job_cancelled = True
+        logger.info("Background job cancelled: %s", title)
+        if not self._closing and self._active_bar is not None:
+            self._active_bar.reset_idle(f"{title} cancelled")
 
     def _on_job_progress(self, snap: object) -> None:
         if self._closing:
@@ -309,30 +334,46 @@ class MainWindow(QMainWindow):
         if self._closing:
             return
         logger.error("Job '%s' failed: %s", title, err)
+        if self._active_bar is not None:
+            self._active_bar.reset_idle(f"{title} failed")
         QMessageBox.critical(self, f"{title} Failed", f"An error occurred:\n{err}")
 
-    def _on_job_finished(self, title: str) -> None:
+    def _on_job_finished(self, title: str, worker: TaskWorker | None = None) -> None:
+        if worker is not None:
+            self._active_workers.discard(worker)
         bar = self._active_bar
+        was_cancelled = self._job_cancelled
         self._active_pause = None
         self._active_cancel = None
         self._active_bar = None
+        self._job_cancelled = False
         if self._closing:
             return
         self._set_views_busy(False)
         if bar is not None:
+            # Always exit indeterminate marquee mode (0, 0) cleanly!
+            bar.progress_bar.setRange(0, 100)
             bar.set_running(False)
-        self.statusBar().showMessage(f"Finished: {title}")
+            if was_cancelled:
+                bar.progress_bar.setValue(0)
+                bar.status_label.setText(f"{title} cancelled")
+            elif bar.progress_bar.value() >= 100:
+                bar.status_label.setText(f"{title} complete")
+        self.statusBar().showMessage(
+            f"Cancelled: {title}" if was_cancelled else f"Finished: {title}"
+        )
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         self._closing = True
         if self._active_cancel is not None:
-            self._active_cancel.set()
+            self._active_cancel.cancel()
             if self._active_pause is not None:
                 self._active_pause.resume()
         self._pool.clear()
         self._thumb_pool.clear()
         self._pool.waitForDone(5000)
         self._thumb_pool.waitForDone(2000)
+        self._active_workers.clear()
         logging.getLogger("mediavault").removeHandler(self._log_bridge.handler)
         self._plugin.close()
         self._db.close_all()

@@ -104,7 +104,7 @@ def test_full_pipeline_read_only_verified_and_idempotent(tmp_path: Path) -> None
         assert dry.copied_count == 0
         assert not dest.exists()  # Dry run writes NOTHING to disk!
 
-        # 5. Real verified export
+        # 5. Real verified export (explicit sidecar-only mode to verify exact raw byte match + .xmp)
         real = exporter.execute_export(
             plan,
             dest,
@@ -112,6 +112,7 @@ def test_full_pipeline_read_only_verified_and_idempotent(tmp_path: Path) -> None
             naming_template="{date}_{orig}",
             dry_run=False,
             write_xmp_sidecars=True,
+            embed_xmp_tags=False,
             preserve_timestamps=True,
         )
         assert real.status == "completed"
