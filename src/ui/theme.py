@@ -84,6 +84,14 @@ QWidget {{
 QMainWindow, QWidget#rootContent {{
     background-color: {p['bg']};
 }}
+QDialog, QMessageBox {{
+    background-color: {p['surface']};
+    color: {p['text']};
+}}
+QMessageBox QLabel {{
+    color: {p['text']};
+    background-color: transparent;
+}}
 QFrame#sidebar {{
     background-color: {p['sidebar_bg']};
     border: none;
@@ -97,6 +105,42 @@ QLabel#brandTitle {{
 QLabel#brandSubtitle {{
     color: #64748B;
     font-size: 11px;
+}}
+QFrame#profileBox {{
+    background-color: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    border-radius: 10px;
+}}
+QFrame#profileBoxActive {{
+    background-color: rgba(20, 184, 166, 0.14);
+    border: 1px solid rgba(45, 212, 191, 0.55);
+    border-radius: 10px;
+}}
+QLabel#profileLabel {{
+    color: #94A3B8;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.6px;
+}}
+QComboBox#profileCombo {{
+    background-color: #1E293B;
+    color: #F8FAFC;
+    border: 1px solid rgba(148, 163, 184, 0.30);
+    border-radius: 6px;
+    padding: 4px 8px;
+    font-size: 12px;
+}}
+QPushButton#profileManageBtn {{
+    background-color: rgba(255, 255, 255, 0.08);
+    color: #E2E8F0;
+    border: 1px solid rgba(148, 163, 184, 0.30);
+    border-radius: 6px;
+    padding: 4px 8px;
+    font-size: 11px;
+    font-weight: 600;
+}}
+QPushButton#profileManageBtn:hover {{
+    background-color: rgba(255, 255, 255, 0.15);
 }}
 QListWidget#navList {{
     background-color: transparent;

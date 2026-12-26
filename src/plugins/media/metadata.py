@@ -20,7 +20,7 @@ from src.core.paths import resolve_binary, to_extended_path
 from src.core.plugin_base import EnrichmentResult, FileRecord, MetadataExtractor, MetadataRecord
 
 from .date_resolver import resolve_capture_date
-from .device_detector import detect_device
+from .device_detector import detect_device_ex
 from .screenshot_detector import classify_screenshot
 
 logger = get_logger(__name__)
@@ -716,9 +716,18 @@ class MediaMetadataExtractor(MetadataExtractor):
                 ctime_ns=rec.ctime_ns,
                 mtime_ns=rec.mtime_ns,
             )
-            make, model, normalized_device, device_source = detect_device(
-                rec.abs_path, raw_exif, raw_ffprobe
+            det_dev = detect_device_ex(
+                rec.abs_path,
+                raw_exif,
+                raw_ffprobe,
+                duration_sec=duration,
             )
+            make = det_dev.raw_make
+            model = det_dev.raw_model
+            normalized_device = det_dev.normalized_device
+            device_source = det_dev.device_source
+            device_platform = det_dev.platform
+            capture_app = det_dev.capture_app
             is_shot, shot_score, shot_signals = classify_screenshot(
                 Path(rec.abs_path),
                 category=rec.category,
@@ -727,6 +736,10 @@ class MediaMetadataExtractor(MetadataExtractor):
                 raw_exif=raw_exif,
                 threshold=self._screenshot_threshold,
             )
+            if det_dev.is_screen_recording and not is_shot:
+                is_shot = True
+                shot_score = max(shot_score, 0.90)
+                shot_signals = {**shot_signals, "screen_recording_filename": 0.90}
 
             # Trim bloated binary/SourceFile keys before storing JSON in SQLite.
             slim_exif = {
@@ -743,6 +756,10 @@ class MediaMetadataExtractor(MetadataExtractor):
                 camera_model=model,
                 normalized_device=normalized_device,
                 device_source=device_source,
+                device_platform=device_platform,
+                capture_app=capture_app,
+                is_downloaded_video=det_dev.is_downloaded_video,
+                is_social_media=det_dev.is_social_media,
                 width=width,
                 height=height,
                 duration_sec=duration,

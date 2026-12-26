@@ -5,7 +5,9 @@ from __future__ import annotations
 import os
 from collections import deque
 
+from PySide6.QtCore import Qt, QThreadPool
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
     QHBoxLayout,
     QHeaderView,
@@ -22,16 +24,27 @@ from PySide6.QtWidgets import (
 from src.core.config import AppConfig
 from src.core.database import DatabaseManager
 from src.ui.models import DictTableModel
+from src.ui.workers import AsyncQueryLoader
 
 
 class LogsView(QWidget):
     """Displays live color-safe logs, export history, and DB maintenance controls."""
 
-    def __init__(self, db: DatabaseManager, config: AppConfig, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        db: DatabaseManager,
+        config: AppConfig,
+        *,
+        query_pool: QThreadPool | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self._db = db
         self._config = config
         self._buffer: deque[tuple[str, str]] = deque(maxlen=2500)
+        self._query_pool = query_pool or QThreadPool(self)
+        self._refresh_req_id = 0
+        self._active_loaders: set[AsyncQueryLoader] = set()
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 20, 24, 20)
@@ -70,6 +83,9 @@ class LogsView(QWidget):
         hlbl = QLabel("Export Run History")
         hlbl.setObjectName("sectionTitle")
         hist_row.addWidget(hlbl)
+        self._refresh_lbl = QLabel("")
+        self._refresh_lbl.setObjectName("pageSubtitle")
+        hist_row.addWidget(self._refresh_lbl)
         hist_row.addStretch(1)
         vacuum_btn = QPushButton("Optimize Database (VACUUM)")
         vacuum_btn.setToolTip("Compact the local SQLite catalog database and truncate WAL journal frames.")
@@ -136,4 +152,32 @@ class LogsView(QWidget):
         QMessageBox.information(self, "Database Optimized", "SQLite WAL checkpoint and VACUUM completed.")
 
     def refresh(self) -> None:
-        self._hist_model.set_rows(self._db.list_export_runs(30))
+        self._refresh_req_id += 1
+        req_id = self._refresh_req_id
+        self._refresh_lbl.setText("Refreshing...")
+        loader = AsyncQueryLoader(req_id, lambda: self._db.list_export_runs(30))
+        self._active_loaders.add(loader)
+        loader.signals.loaded.connect(self._on_loaded, Qt.ConnectionType.QueuedConnection)
+        loader.signals.failed.connect(self._on_failed, Qt.ConnectionType.QueuedConnection)
+        loader.signals.finished.connect(self._on_loader_finished, Qt.ConnectionType.QueuedConnection)
+        self._query_pool.start(loader)
+
+    def _on_loader_finished(self, loader: object) -> None:
+        self._active_loaders.discard(loader)  # type: ignore[arg-type]
+
+    def wait_for_refresh(self, timeout_ms: int = 5000) -> bool:
+        ok = self._query_pool.waitForDone(timeout_ms)
+        app = QApplication.instance()
+        if app is not None:
+            app.processEvents()
+        return ok
+
+    def _on_failed(self, req_id: int, _err: str) -> None:
+        if req_id == self._refresh_req_id:
+            self._refresh_lbl.setText("")
+
+    def _on_loaded(self, req_id: int, rows: object) -> None:
+        if req_id != self._refresh_req_id or not isinstance(rows, list):
+            return
+        self._refresh_lbl.setText("")
+        self._hist_model.set_rows(rows)

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
+from PySide6.QtCore import Qt, QThreadPool
 from PySide6.QtWidgets import (
+    QApplication,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -21,6 +23,7 @@ from src.core.database import DatabaseManager
 from src.plugins.media.plugin import MediaDomainPlugin
 from src.ui.models import DictTableModel, format_bytes
 from src.ui.widgets.common import StatCard
+from src.ui.workers import AsyncQueryLoader
 
 
 class DashboardView(QWidget):
@@ -32,6 +35,8 @@ class DashboardView(QWidget):
         plugin: MediaDomainPlugin,
         secrets: SecretStore,
         on_navigate: Callable[[int], None],
+        *,
+        query_pool: QThreadPool | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -39,6 +44,10 @@ class DashboardView(QWidget):
         self._plugin = plugin
         self._secrets = secrets
         self._on_navigate = on_navigate
+        self._query_pool = query_pool or QThreadPool(self)
+        self._refresh_req_id = 0
+        self._active_loaders: set[AsyncQueryLoader] = set()
+        self._last_applied_req_id = 0
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 20, 24, 20)
@@ -53,6 +62,10 @@ class DashboardView(QWidget):
         title_box.addWidget(title)
         title_box.addWidget(sub)
         header.addLayout(title_box, 1)
+
+        self._refresh_lbl = QLabel("")
+        self._refresh_lbl.setObjectName("pageSubtitle")
+        header.addWidget(self._refresh_lbl)
 
         refresh_btn = QPushButton("Refresh")
         refresh_btn.setToolTip("Reload catalog counts, engine status, and recent scan history.")
@@ -110,13 +123,13 @@ class DashboardView(QWidget):
         btn_scan.clicked.connect(lambda: self._on_navigate(1))
         btn_dedup = QPushButton("2. Review Duplicates")
         btn_dedup.setToolTip("Inspect exact duplicates, similar photos, and AI-suggested burst groups.")
-        btn_dedup.clicked.connect(lambda: self._on_navigate(3))
+        btn_dedup.clicked.connect(lambda: self._on_navigate(4))
         btn_ai = QPushButton("3. Optional AI Enrich")
         btn_ai.setToolTip("Optionally generate smart captions, events, and tags from metadata only.")
-        btn_ai.clicked.connect(lambda: self._on_navigate(4))
+        btn_ai.clicked.connect(lambda: self._on_navigate(5))
         btn_export = QPushButton("4. Preview && Export")
         btn_export.setToolTip("Preview organized folders and safely copy verified files to a destination.")
-        btn_export.clicked.connect(lambda: self._on_navigate(5))
+        btn_export.clicked.connect(lambda: self._on_navigate(6))
         for b in (btn_scan, btn_dedup, btn_ai, btn_export):
             actions.addWidget(b)
         actions.addStretch(1)
@@ -147,11 +160,54 @@ class DashboardView(QWidget):
         self.refresh()
 
     def refresh(self) -> None:
-        tools = self._plugin.get_tool_status()
+        self._refresh_req_id += 1
+        req_id = self._refresh_req_id
+        self._refresh_lbl.setText("Refreshing...")
+
+        def _fetch() -> dict[str, object]:
+            return {
+                "tools": self._plugin.get_tool_status(),
+                "key_info": self._secrets.get_gemini_api_key(),
+                "stats": self._db.get_dashboard_stats(),
+                "ai_stats": self._db.get_ai_enrichment_counts(),
+                "sessions": self._db.list_scan_sessions(12),
+            }
+
+        loader = AsyncQueryLoader(req_id, _fetch)
+        self._active_loaders.add(loader)
+        loader.signals.loaded.connect(self._on_loaded, Qt.ConnectionType.QueuedConnection)
+        loader.signals.failed.connect(self._on_load_failed, Qt.ConnectionType.QueuedConnection)
+        loader.signals.finished.connect(self._on_loader_finished, Qt.ConnectionType.QueuedConnection)
+        self._query_pool.start(loader)
+
+    def _on_loader_finished(self, loader: object) -> None:
+        self._active_loaders.discard(loader)  # type: ignore[arg-type]
+
+    def wait_for_refresh(self, timeout_ms: int = 5000) -> bool:
+        ok = self._query_pool.waitForDone(timeout_ms)
+        app = QApplication.instance()
+        if app is not None:
+            app.processEvents()
+        return ok
+
+    def _on_load_failed(self, req_id: int, _err: str) -> None:
+        if req_id == self._refresh_req_id:
+            self._refresh_lbl.setText("")
+
+    def _on_loaded(self, req_id: int, payload: object) -> None:
+        if req_id != self._refresh_req_id or not isinstance(payload, dict):
+            return
+        self._last_applied_req_id = req_id
+        self._refresh_lbl.setText("")
+        tools = payload["tools"]
+        key, src = payload["key_info"]
+        stats = payload["stats"]
+        ai_stats = payload["ai_stats"]
+        sessions = payload["sessions"]
+
         self._set_badge(self._exif_badge, "ExifTool", bool(tools["exiftool"]), missing_warn=True, missing_text="Fallback (Pillow)")
         self._set_badge(self._ffp_badge, "ffprobe", bool(tools["ffprobe"]), missing_warn=True, missing_text="Not Found")
         self._set_badge(self._ffm_badge, "ffmpeg", bool(tools["ffmpeg"]), missing_warn=False, missing_text="Optional")
-        key, src = self._secrets.get_gemini_api_key()
         if key:
             self._ai_badge.setText(f"Gemini AI: Ready ({src})")
             self._ai_badge.setObjectName("badgeOk")
@@ -160,7 +216,6 @@ class DashboardView(QWidget):
             self._ai_badge.setObjectName("badgeWarn")
         self._ai_badge.style().polish(self._ai_badge)
 
-        stats = self._db.get_dashboard_stats()
         self._card_media.update_metric(
             f"{stats['unique_media_count']:,}",
             (
@@ -188,7 +243,6 @@ class DashboardView(QWidget):
             f"{stats['screenshot_count']:,}",
             f"{stats['meta_count']:,} metadata records indexed",
         )
-        ai_stats = self._db.get_ai_stats()
         self._card_ai.update_metric(
             f"{ai_stats['total_enriched']:,} enriched",
             (
@@ -197,7 +251,7 @@ class DashboardView(QWidget):
                 f"{ai_stats['remaining']:,} left · {ai_stats['failed_count']:,} err"
             ),
         )
-        self._sessions_model.set_rows(self._db.list_scan_sessions(12))
+        self._sessions_model.set_rows(sessions)
 
     @staticmethod
     def _set_badge(

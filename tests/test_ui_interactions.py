@@ -40,7 +40,7 @@ def test_ui_all_views_themes_and_source_management(tmp_path: Path) -> None:
         win._scan.refresh()
         assert win._scan._table.rowCount() == 0
 
-        for idx in range(8):
+        for idx in range(9):
             win._nav.setCurrentRow(idx)
             app.processEvents()
         win.apply_theme("dark")
@@ -101,17 +101,21 @@ def test_catalog_pagination_2000_rows_and_low_memory_model(tmp_path: Path) -> No
     win = MainWindow(config=cfg, db=db, plugin=plugin, secrets=secrets)
     try:
         win._nav.setCurrentRow(2)
-        app.processEvents()
+        win._catalog.wait_for_refresh()
         # Only 250 rows loaded per page, NOT all 2,000!
         assert win._catalog._model.rowCount() == 250
         assert win._catalog._total_count == 2000
         first_row = win._catalog._model.row_at(0)
         assert first_row is not None and "raw_exif_json" not in first_row
 
-        # Advance page & filter search
+        # Advance page & filter search (trigger debounced search immediately)
         win._catalog._next_page()
+        win._catalog.wait_for_refresh()
         assert win._catalog._page_index == 1
         win._catalog._search.setText("photo_1999")
+        win._catalog._search_timer.stop()
+        win._catalog._reset_and_refresh()
+        win._catalog.wait_for_refresh()
         assert win._catalog._model.rowCount() == 1
     finally:
         win.close()
@@ -237,12 +241,14 @@ def test_unique_catalog_default_copies_badge_lazy_tree_and_reset_refresh(tmp_pat
     try:
         # Default catalog shows ONLY 1 unique canonical item with Copies == 2
         win._catalog.refresh()
+        win._catalog.wait_for_refresh()
         assert win._catalog._total_count == 1
         row0 = win._catalog._model.row_at(0)
         assert row0 is not None and row0["copy_count"] == 2
 
         # Toggle "Show duplicate copies" -> shows both rows
         win._catalog._show_copies_chk.setChecked(True)
+        win._catalog.wait_for_refresh()
         assert win._catalog._total_count == 2
 
         # Dashboard shows unique vs scanned metrics
@@ -317,15 +323,111 @@ def test_unique_catalog_default_copies_badge_lazy_tree_and_reset_refresh(tmp_pat
             )
         )
         win._ai.refresh()
+        win._ai.wait_for_refresh()
         assert win._ai._model.rowCount() >= 1
         sample_idx = win._ai._model.index(0, 0)
         assert win._ai._model.data(sample_idx) in {"a.jpg", "b_copy.jpg"}
 
+        # Verify Devices tab renders asynchronously + ExportView has platform dropdown & Rearrange button
+        win._nav.setCurrentRow(3)
+        win._devices.wait_for_refresh()
+        assert win._export._platform_combo.count() == 2
+        assert win._export._platform_combo.toolTip().strip() != ""
+        assert win._export._rearrange_btn.toolTip().strip() != ""
+
         # Reset UI refresh clears export tree & catalog state immediately
         db.clear_catalog(keep_ai_cache=True)
         win._on_data_reset(False)
+        win._catalog.wait_for_refresh()
         assert win._export._tree.topLevelItemCount() == 0
         assert win._catalog._total_count == 0
+    finally:
+        win.close()
+        app.processEvents()
+
+
+def test_iter009_v7_to_v8_migration_and_ui_polish(tmp_path: Path) -> None:
+    import sqlite3
+
+    from src.core.database import (
+        _MIGRATION_V1,
+        _MIGRATION_V2,
+        _MIGRATION_V3,
+        _MIGRATION_V4,
+        _MIGRATION_V5,
+    )
+
+    app = QApplication.instance() or QApplication([])
+    db_path = tmp_path / "mediavault.db"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        for script in (_MIGRATION_V1, _MIGRATION_V2, _MIGRATION_V3, _MIGRATION_V4, _MIGRATION_V5):
+            conn.executescript(script)
+        for v in (1, 2, 3, 4, 5, 6, 7):
+            conn.execute(
+                "INSERT INTO schema_migrations(version, applied_at, description) VALUES (?, '2026-01-01', 'legacy')",
+                (v,),
+            )
+        conn.execute(
+            "INSERT INTO source_folders(path, label, enabled, recursive, added_at) VALUES ('C:/Src', 'Src', 1, 1, '2026-01-01')"
+        )
+        conn.execute(
+            """
+            INSERT INTO files(source_folder_id, abs_path, rel_path, file_name, extension, file_type, category,
+                              file_size, mtime_ns, ctime_ns, atime_ns, blake3_hash, updated_at)
+            VALUES (1, 'C:/Src/keep.jpg', 'keep.jpg', 'keep.jpg', '.jpg', 'jpg', 'photo',
+                    5000, 0, 0, 0, 'hv7_1', '2026-01-01')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO export_runs(strategy_name, naming_template, destination_root, is_dry_run,
+                                    write_xmp, preserve_timestamps, started_at, status, planned_count)
+            VALUES ('hybrid_bucket', '{orig}', 'H:/Media', 0, 1, 1, '2026-01-01', 'completed', 1)
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO export_items(export_run_id, file_id, source_path, destination_path,
+                                     collision_action, status, source_hash, verified_copy_hash_match, processed_at)
+            VALUES (1, 1, 'C:/Src/keep.jpg', 'H:/Media/keep.jpg', 'copy', 'copied', 'hv7_1', 1, '2026-01-01')
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    cfg = AppConfig(data_dir=str(tmp_path))
+    db = DatabaseManager(cfg.db_path)
+    plugin = MediaDomainPlugin()
+    secrets = SecretStore(service="MediaVaultIter009Test")
+    win = MainWindow(config=cfg, db=db, plugin=plugin, secrets=secrets)
+    try:
+        with db.read_connection() as c:
+            ver = c.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
+            assert ver == 8
+            ei = c.execute("SELECT dest_root FROM export_items WHERE id = 1").fetchone()
+            assert ei["dest_root"] == "H:/Media"
+
+        # ExportView filename format is wide enough & target dropdown exists
+        assert win._export._tmpl_edit.minimumWidth() >= 220
+        assert win._export._target_combo.count() >= 1
+        assert "Sync" in win._export._rearrange_btn.text()
+
+        # DevicesView status bar resets cleanly after a no-progress job completes
+        win._nav.setCurrentRow(3)
+        win._devices.wait_for_refresh()
+        win._start_job("Resolve Devices with AI", lambda _p, _c, _pr: [], win._devices.job_bar, lambda _r: win._devices.job_bar.reset_idle("AI resolve complete — no suggestions"))
+        win._pool.waitForDone(3000)
+        app.processEvents()
+        assert "Starting" not in win._devices.job_bar.status_label.text()
+
+        # Double-clicking a device row opens Library Catalog filtered to that device
+        assert win._devices._table.rowCount() >= 1
+        win._devices._on_row_double_clicked(0, 0)
+        win._catalog.wait_for_refresh()
+        assert win._nav.currentRow() == 2
+        assert win._catalog._dev_combo.currentText() == "Unknown"
     finally:
         win.close()
         app.processEvents()

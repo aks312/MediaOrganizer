@@ -6,8 +6,9 @@ import contextlib
 import json
 from collections.abc import Callable
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QThreadPool
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -35,11 +36,16 @@ from src.plugins.media.ai_enricher import (
     AiSuggestionsBundle,
     GeminiEnricher,
     apply_ai_suggestions,
-    build_ai_suggestions,
+    get_pending_ai_suggestions,
     verify_api_key,
 )
+from src.plugins.media.pipeline import run_metadata_extraction
 from src.ui.models import DictTableModel
 from src.ui.widgets.common import JobControlBar
+from src.ui.widgets.recheck_dialog import RecheckCategoryDialog
+from src.ui.workers import AsyncQueryLoader
+
+DEFAULT_AI_PAGE_SIZE = 250
 
 
 class AiSuggestionsDialog(QDialog):
@@ -78,6 +84,11 @@ class AiSuggestionsDialog(QDialog):
         self._chk_dev.setToolTip("Toggle all suggested human-readable device name upgrades.")
         self._chk_dev.toggled.connect(lambda on: self._toggle_kind("device", on))
 
+        self._chk_events = QCheckBox(f"Detected Events / Scenes ({len(bundle.events)})")
+        self._chk_events.setChecked(bool(bundle.events))
+        self._chk_events.setToolTip("Mark detected event and scene enrichment updates as reviewed.")
+        self._chk_events.toggled.connect(lambda on: self._toggle_kind("event", on))
+
         self._chk_sim = QCheckBox(
             f"Flag {len(bundle.similar_groups)} Possible Duplicate / Burst Groups (review only)"
         )
@@ -86,13 +97,13 @@ class AiSuggestionsDialog(QDialog):
             "Flags similar groups inside the Duplicates tab for manual review. Never auto-skips or deletes."
         )
 
-        for c in (self._chk_shots, self._chk_junk, self._chk_dev):
+        for c in (self._chk_shots, self._chk_junk, self._chk_dev, self._chk_events):
             cat_row.addWidget(c)
         cat_row.addStretch(1)
         layout.addLayout(cat_row)
         layout.addWidget(self._chk_sim)
 
-        all_suggestions = bundle.screenshots + bundle.junk + bundle.devices
+        all_suggestions = bundle.actionable_rows
         self._table = QTableWidget(len(all_suggestions), 5)
         self._table.setHorizontalHeaderLabels(["Apply", "Type", "File", "Current Value", "AI Suggestion / Reason"])
         self._table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
@@ -149,6 +160,8 @@ class AiEnrichView(QWidget):
         on_data_changed: Callable[[], None],
         *,
         plugin: DomainPlugin | None = None,
+        query_pool: QThreadPool | None = None,
+        page_size: int = DEFAULT_AI_PAGE_SIZE,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -156,8 +169,16 @@ class AiEnrichView(QWidget):
         self._config = config
         self._secrets = secrets
         self._plugin = plugin
+        self._query_pool = query_pool or QThreadPool(self)
         self._start_job = start_job
         self._on_data_changed = on_data_changed
+        self._page_size = max(10, page_size)
+        self._page_index = 0
+        self._total_enriched_rows = 0
+        self._refresh_req_id = 0
+        self._last_applied_req_id = 0
+        self._active_loaders: set[AsyncQueryLoader] = set()
+        self._busy = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 20, 24, 20)
@@ -190,6 +211,9 @@ class AiEnrichView(QWidget):
         self._failed_lbl.setToolTip("Items whose previous AI request failed (e.g., temporary 503 error).")
         sl.addWidget(self._enriched_summary_lbl)
         sl.addStretch(1)
+        self._refresh_lbl = QLabel("")
+        self._refresh_lbl.setObjectName("pageSubtitle")
+        sl.addWidget(self._refresh_lbl)
         sl.addWidget(self._remaining_lbl)
         sl.addWidget(self._failed_lbl)
         layout.addWidget(summary_card)
@@ -237,9 +261,11 @@ class AiEnrichView(QWidget):
 
         row2.addWidget(QLabel("Items/call:"))
         self._chunk_spin = QSpinBox()
-        self._chunk_spin.setRange(5, 50)
-        self._chunk_spin.setValue(self._config.ai_batch_size)
-        self._chunk_spin.setToolTip("Number of metadata records packed into a single Gemini API call (25–50 is fastest).")
+        self._chunk_spin.setRange(5, 40)
+        self._chunk_spin.setValue(max(5, min(40, int(self._config.ai_batch_size or 25))))
+        self._chunk_spin.setToolTip(
+            "Number of metadata records packed into a single Gemini API call (default 25; auto-splits if JSON truncates)."
+        )
         row2.addWidget(self._chunk_spin)
 
         self._retry_failed_chk = QCheckBox("Include previously failed items")
@@ -268,9 +294,15 @@ class AiEnrichView(QWidget):
 
         self._apply_btn = QPushButton("Review && Apply AI Suggestions")
         self._apply_btn.setToolTip(
-            "Review suggested screenshots, junk exclusions, cleaner device names, and possible burst groups before applying."
+            "Review suggested screenshots, junk exclusions, cleaner device names, detected events, and possible burst groups."
         )
         self._apply_btn.clicked.connect(self._open_suggestions_dialog)
+
+        self._recheck_cat_btn = QPushButton("Re-check Category...")
+        self._recheck_cat_btn.setToolTip(
+            "Target one existing slice (Junk, Screenshots, Unknown Device, Missing Date, or low-confidence) without re-scanning everything."
+        )
+        self._recheck_cat_btn.clicked.connect(self._open_recheck_category)
 
         self._est_label = QLabel("No estimate yet.")
         self._est_label.setObjectName("pageSubtitle")
@@ -278,6 +310,7 @@ class AiEnrichView(QWidget):
         row3.addWidget(self._est_btn)
         row3.addWidget(self._run_btn)
         row3.addWidget(self._apply_btn)
+        row3.addWidget(self._recheck_cat_btn)
         row3.addWidget(self._est_label, 1)
         cl.addLayout(row3)
         layout.addWidget(card)
@@ -309,19 +342,107 @@ class AiEnrichView(QWidget):
         self._table.setColumnWidth(4, 280)
         layout.addWidget(self._table, 1)
 
+        # Pagination footer (250 rows/page matching Library Catalog)
+        pager = QHBoxLayout()
+        self._prev_btn = QPushButton("← Previous")
+        self._prev_btn.setToolTip("Go to the previous page of AI-enriched records.")
+        self._prev_btn.clicked.connect(self._prev_page)
+        self._page_lbl = QLabel("Page 1 / 1")
+        self._page_lbl.setObjectName("pageSubtitle")
+        self._next_btn = QPushButton("Next →")
+        self._next_btn.setToolTip("Go to the next page of AI-enriched records.")
+        self._next_btn.clicked.connect(self._next_page)
+        pager.addWidget(self._prev_btn)
+        pager.addWidget(self._page_lbl)
+        pager.addWidget(self._next_btn)
+        pager.addStretch(1)
+        layout.addLayout(pager)
+
         self.refresh()
 
+    def _prev_page(self) -> None:
+        if self._page_index > 0:
+            self._page_index -= 1
+            self.refresh()
+
+    def _next_page(self) -> None:
+        max_page = max(0, (self._total_enriched_rows - 1) // self._page_size)
+        if self._page_index < max_page:
+            self._page_index += 1
+            self.refresh()
+
     def refresh(self) -> None:
-        key, src = self._secrets.get_gemini_api_key()
-        if key:
-            self._key_badge.setText(f"API Key: Configured ({src})")
+        self._refresh_req_id += 1
+        req_id = self._refresh_req_id
+        self._refresh_lbl.setText("Refreshing...")
+        page_idx = self._page_index
+        page_size = self._page_size
+
+        def _fetch() -> dict[str, object]:
+            key, src = self._secrets.get_gemini_api_key()
+            ai_stats = self._db.get_ai_enrichment_counts()
+            bundle = get_pending_ai_suggestions(self._db)
+            total_rows = self._db.count_ai_enrichments()
+            total_pages = max(1, (total_rows + page_size - 1) // page_size)
+            clamped = min(page_idx, total_pages - 1)
+            rows = self._db.list_ai_enrichments(limit=page_size, offset=clamped * page_size)
+            formatted = []
+            for r in rows:
+                try:
+                    tags = ", ".join(json.loads(r.get("tags_json") or "[]"))
+                except ValueError:
+                    tags = ""
+                item = dict(r)
+                item["tags_display"] = tags
+                item["tokens"] = int(r.get("input_tokens") or 0) + int(r.get("output_tokens") or 0)
+                formatted.append(item)
+            return {
+                "key_present": bool(key),
+                "key_src": src,
+                "ai_stats": ai_stats,
+                "suggestions_count": bundle.total_count,
+                "total_rows": total_rows,
+                "total_pages": total_pages,
+                "page_index": clamped,
+                "formatted": formatted,
+            }
+
+        loader = AsyncQueryLoader(req_id, _fetch)
+        self._active_loaders.add(loader)
+        loader.signals.loaded.connect(self._on_loaded, Qt.ConnectionType.QueuedConnection)
+        loader.signals.failed.connect(self._on_load_failed, Qt.ConnectionType.QueuedConnection)
+        loader.signals.finished.connect(self._on_loader_finished, Qt.ConnectionType.QueuedConnection)
+        self._query_pool.start(loader)
+
+    def _on_loader_finished(self, loader: object) -> None:
+        self._active_loaders.discard(loader)  # type: ignore[arg-type]
+
+    def wait_for_refresh(self, timeout_ms: int = 5000) -> bool:
+        ok = self._query_pool.waitForDone(timeout_ms)
+        app = QApplication.instance()
+        if app is not None:
+            app.processEvents()
+        return ok
+
+    def _on_load_failed(self, req_id: int, _err: str) -> None:
+        if req_id == self._refresh_req_id:
+            self._refresh_lbl.setText("")
+
+    def _on_loaded(self, req_id: int, payload: object) -> None:
+        if req_id != self._refresh_req_id or not isinstance(payload, dict):
+            return
+        self._last_applied_req_id = req_id
+        self._refresh_lbl.setText("")
+
+        if payload["key_present"]:
+            self._key_badge.setText(f"API Key: Configured ({payload['key_src']})")
             self._key_badge.setObjectName("badgeOk")
         else:
             self._key_badge.setText("API Key: Missing (set in Settings)")
             self._key_badge.setObjectName("badgeWarn")
         self._key_badge.style().polish(self._key_badge)
 
-        ai_stats = self._db.get_ai_stats()
+        ai_stats = payload["ai_stats"]
         self._enriched_summary_lbl.setText(
             f"Enriched: {ai_stats['total_enriched']:,} total "
             f"({ai_stats['photos_enriched']:,} Photos · {ai_stats['videos_enriched']:,} Videos · "
@@ -330,26 +451,23 @@ class AiEnrichView(QWidget):
         self._remaining_lbl.setText(f"Remaining: {ai_stats['remaining']:,} unenriched")
         self._failed_lbl.setText(f"Failed / Retryable: {ai_stats['failed_count']:,} errors")
 
-        bundle = build_ai_suggestions(self._db)
-        self._apply_btn.setEnabled(bundle.total_count > 0)
+        sug_count = int(payload["suggestions_count"])
+        self._apply_btn.setEnabled(sug_count > 0 and not self._busy)
         self._apply_btn.setText(
-            f"Review && Apply AI Suggestions ({bundle.total_count:,})"
-            if bundle.total_count > 0
+            f"Review && Apply AI Suggestions ({sug_count:,})"
+            if sug_count > 0
             else "Review && Apply AI Suggestions"
         )
 
-        rows = self._db.list_ai_enrichments(500)
-        formatted = []
-        for r in rows:
-            try:
-                tags = ", ".join(json.loads(r.get("tags_json") or "[]"))
-            except ValueError:
-                tags = ""
-            item = dict(r)
-            item["tags_display"] = tags
-            item["tokens"] = int(r.get("input_tokens") or 0) + int(r.get("output_tokens") or 0)
-            formatted.append(item)
-        self._model.set_rows(formatted)
+        self._total_enriched_rows = int(payload["total_rows"])
+        total_pages = int(payload["total_pages"])
+        self._page_index = int(payload["page_index"])
+        self._model.set_rows(payload["formatted"])
+        self._page_lbl.setText(
+            f"Page {self._page_index + 1} / {total_pages} ({self._total_enriched_rows:,} records)"
+        )
+        self._prev_btn.setEnabled(self._page_index > 0)
+        self._next_btn.setEnabled(self._page_index + 1 < total_pages)
 
     def _estimate(self) -> None:
         enricher = GeminiEnricher(
@@ -448,7 +566,7 @@ class AiEnrichView(QWidget):
         self._start_job("Gemini AI Enrich", task, self.job_bar, self._after_job)
 
     def _open_suggestions_dialog(self) -> None:
-        bundle = build_ai_suggestions(self._db)
+        bundle = get_pending_ai_suggestions(self._db)
         if bundle.total_count == 0:
             QMessageBox.information(self, "No Suggestions", "No unapplied AI suggestions are pending.")
             return
@@ -457,23 +575,23 @@ class AiEnrichView(QWidget):
             return
         selected, include_similar = dlg.selected_suggestions()
         sim_groups = bundle.similar_groups if include_similar else None
-        applied = apply_ai_suggestions(self._db, selected, similar_groups=sim_groups)
+        applied, affected_ids = apply_ai_suggestions(self._db, selected, similar_groups=sim_groups)
 
-        # Recalculate planned export paths immediately after updating classifications.
-        if self._plugin is not None:
+        # Recalculate planned export paths ONLY for affected rows (never full 42k plan on UI thread!).
+        if self._plugin is not None and affected_ids:
             dest_root = self._config.default_destination or "D:/MediaVaultExport"
             with contextlib.suppress(ValueError):
-                SafeExporter(self._db, self._plugin).build_export_plan(
+                SafeExporter(self._db, self._plugin).recalc_planned_paths_for_ids(
+                    affected_ids,
                     dest_root,
                     strategy_name=self._config.default_folder_strategy,
                     naming_template=self._config.default_naming_template,
                     skip_exact_duplicates=self._config.skip_exact_duplicates,
                     split_screenshots=self._config.split_screenshots,
                     split_videos=self._config.split_videos,
-                    warn_path_length=self._config.warn_path_length,
+                    group_by_platform=self._config.group_by_platform,
                     max_path_length=self._config.max_path_length,
                     max_filename_length=self._config.max_filename_length,
-                    persist_planned_paths=True,
                 )
 
         self.refresh()
@@ -482,17 +600,68 @@ class AiEnrichView(QWidget):
             self,
             "Suggestions Applied",
             f"Applied {applied:,} suggestion(s) to the catalog.\n"
-            "Dashboard, Catalog, Duplicates, and Preview & Export have been refreshed.",
+            "Dashboard, Catalog, Duplicates, and affected planned paths have been refreshed.",
         )
+
+    def _open_recheck_category(self) -> None:
+        dlg = RecheckCategoryDialog(self._db, self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        slice_key, mode, force_reanalyze = dlg.selection()
+        ids = self._db.fetch_file_ids_for_recheck(slice_key)
+        if not ids:
+            QMessageBox.information(self, "No Matching Items", "No catalog items match that category slice.")
+            return
+
+        if mode == "local":
+            if self._plugin is None:
+                QMessageBox.warning(self, "Unavailable", "Media plugin is not available.")
+                return
+            plugin = self._plugin
+
+            def task(pause, cancel, progress):
+                return run_metadata_extraction(
+                    self._db,
+                    plugin,
+                    target_file_ids=ids,
+                    pause_controller=pause,
+                    cancel_event=cancel,
+                    progress_cb=progress,
+                )
+
+            self._start_job(f"Re-scan Category ({slice_key})", task, self.job_bar, self._after_job)
+            return
+
+        key, _src = self._secrets.get_gemini_api_key()
+        if not key:
+            QMessageBox.warning(self, "API Key Required", "Configure your Gemini API key in Settings first.")
+            return
+        model = self._model_combo.currentText().strip() or "gemini-2.5-flash"
+        chunk_size = self._chunk_spin.value()
+        enricher = GeminiEnricher(self._db, api_key=key, model_name=model, batch_chunk_size=chunk_size)
+
+        def ai_task(pause, cancel, progress):
+            return enricher.run(
+                max_items=len(ids),
+                target_file_ids=ids,
+                force_reanalyze=force_reanalyze,
+                pause_controller=pause,
+                cancel_event=cancel,
+                progress_cb=progress,
+            )
+
+        self._start_job(f"AI Re-check ({slice_key})", ai_task, self.job_bar, self._after_job)
 
     def _after_job(self, _res: object) -> None:
         self.refresh()
         self._on_data_changed()
 
     def set_busy(self, busy: bool) -> None:
+        self._busy = busy
         self._run_btn.setEnabled(not busy)
         self._est_btn.setEnabled(not busy)
         self._test_btn.setEnabled(not busy)
+        self._recheck_cat_btn.setEnabled(not busy)
         if busy:
             self._apply_btn.setEnabled(False)
         else:

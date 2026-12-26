@@ -36,12 +36,16 @@ def run_metadata_extraction(
     plugin: MediaDomainPlugin,
     *,
     only_missing: bool = True,
-    batch_size: int = 50,
+    target_file_ids: list[int] | None = None,
+    batch_size: int = 250,
     pause_controller: PauseController | None = None,
     cancel_event: threading.Event | CancellationToken | None = None,
     progress_cb: Callable[[ProgressSnapshot], None] | None = None,
 ) -> MetadataSummary:
-    """Extract read-only metadata in batches (persistent ExifTool + ffprobe) and pair companions."""
+    """Extract read-only metadata in batches (persistent ExifTool + ffprobe) and pair companions.
+
+    When ``target_file_ids`` is provided, only those specific files are re-scanned from disk.
+    """
     processed = 0
     paired = 0
     errors = 0
@@ -53,23 +57,26 @@ def run_metadata_extraction(
         registered = True
 
     try:
-        all_files = db.fetch_non_junk_files(only_missing_metadata=False)
-        if cancel_event is not None and cancel_event.is_set():
-            raise JobCancelledError("Metadata extraction cancelled.")
+        if target_file_ids is not None:
+            targets = db.fetch_files_by_ids(target_file_ids)
+        else:
+            all_files = db.fetch_non_junk_files(only_missing_metadata=False)
+            if cancel_event is not None and cancel_event.is_set():
+                raise JobCancelledError("Metadata extraction cancelled.")
 
-        pair_updates = detect_media_pairs(all_files)
-        if pair_updates:
-            for pstart in range(0, len(pair_updates), 50):
-                if cancel_event is not None and cancel_event.is_set():
-                    raise JobCancelledError("Metadata extraction cancelled.")
-                db.update_pair_groups(pair_updates[pstart : pstart + 50])
-            paired = len(pair_updates)
+            pair_updates = detect_media_pairs(all_files)
+            if pair_updates:
+                for pstart in range(0, len(pair_updates), 50):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise JobCancelledError("Metadata extraction cancelled.")
+                    db.update_pair_groups(pair_updates[pstart : pstart + 50])
+                paired = len(pair_updates)
 
-        targets = (
-            db.fetch_non_junk_files(only_missing_metadata=True)
-            if only_missing
-            else all_files
-        )
+            targets = (
+                db.fetch_non_junk_files(only_missing_metadata=True)
+                if only_missing
+                else all_files
+            )
         total = len(targets)
         if total == 0:
             if progress_cb is not None:

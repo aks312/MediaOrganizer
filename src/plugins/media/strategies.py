@@ -117,9 +117,16 @@ class HybridBucketStrategy(FolderStrategy):
 
         if metadata is not None and metadata.is_screenshot:
             bucket = "Screenshots"
+        elif file_record.is_downloaded_video or (metadata is not None and metadata.is_downloaded_video):
+            return Path("Downloaded_Videos", f"{dt.year:04d}")
         elif file_record.category == "raw":
             bucket = "RAW"
-        elif _SOCIAL_APP_RE.search(file_record.abs_path) or _SOCIAL_APP_RE.search(device_str):
+        elif (
+            file_record.is_social_media
+            or (metadata is not None and metadata.is_social_media)
+            or _SOCIAL_APP_RE.search(file_record.abs_path)
+            or _SOCIAL_APP_RE.search(device_str)
+        ):
             bucket = "Social_Apps"
         elif context.split_videos and file_record.category == "video":
             bucket = "Videos"
@@ -198,7 +205,8 @@ class DeviceThenDateStrategy(FolderStrategy):
         date_part = (
             Path(f"{dt.year:04d}", f"{dt.month:02d}") if dt else Path(UNSORTED_NO_DATE_FOLDER)
         )
-        core = Path(device) / date_part
+        plat = _resolve_platform(file_record, metadata)
+        core = Path(plat, device) / date_part if context.group_by_platform else Path(device) / date_part
         return prefix / core if prefix else core
 
 
@@ -215,6 +223,8 @@ class CategoryThenDateStrategy(FolderStrategy):
     ) -> Path:
         if metadata is not None and metadata.is_screenshot:
             cat_folder = "Screenshots"
+        elif file_record.is_downloaded_video or (metadata is not None and metadata.is_downloaded_video):
+            cat_folder = "Downloaded_Videos"
         elif file_record.category == "video":
             cat_folder = "Videos"
         elif file_record.category == "raw":
@@ -250,6 +260,275 @@ class EventOrDateStrategy(FolderStrategy):
         else:
             core = year_part
         return prefix / core if prefix else core
+
+
+_QUARTER_LABELS = (
+    "",
+    "Q1 (Jan-Mar)",
+    "Q1 (Jan-Mar)",
+    "Q1 (Jan-Mar)",
+    "Q2 (Apr-Jun)",
+    "Q2 (Apr-Jun)",
+    "Q2 (Apr-Jun)",
+    "Q3 (Jul-Sep)",
+    "Q3 (Jul-Sep)",
+    "Q3 (Jul-Sep)",
+    "Q4 (Oct-Dec)",
+    "Q4 (Oct-Dec)",
+    "Q4 (Oct-Dec)",
+)
+
+
+class LocationYearStrategy(FolderStrategy):
+    """Places / Country / State - City / YYYY (falls back cleanly when no GPS)."""
+
+    name = "location_year"
+    description = "Location -> Year (Places / Country / State - City / YYYY)"
+    tooltip = (
+        "Groups geotagged photos/videos under Places/Country/State - City/YYYY. "
+        "Items without GPS go to No_Location/YYYY/MM - MonthName/ "
+        "(or Screenshots/YYYY/MM - MonthName/ when Separate Screenshots is checked)."
+    )
+
+    def compute_relative_folder(
+        self,
+        file_record: FileRecord,
+        metadata: MetadataRecord | None,
+        context: ExportContext,
+        enrichment: EnrichmentResult | None = None,
+    ) -> Path:
+        dt = _extract_dt(metadata)
+        if dt is None:
+            return Path(UNSORTED_NO_DATE_FOLDER)
+
+        if context.split_screenshots and metadata is not None and metadata.is_screenshot:
+            return Path("Screenshots", f"{dt.year:04d}", _FULL_MONTH_NAMES[dt.month])
+
+        country = sanitize_windows_name(
+            (metadata.location_country if metadata else None) or "", fallback=""
+        )
+        city = sanitize_windows_name(
+            (metadata.location_city if metadata else None) or "", fallback=""
+        )
+        state = sanitize_windows_name(
+            (metadata.location_state if metadata else None) or "", fallback=""
+        )
+        if country and city:
+            place = f"{state} - {city}" if state and state.lower() != city.lower() else city
+            core = Path("Places", country, sanitize_windows_name(place), f"{dt.year:04d}")
+            if context.split_videos and file_record.category == "video":
+                return Path("Videos") / core
+            return core
+
+        if context.split_videos and file_record.category == "video":
+            return Path("Videos", f"{dt.year:04d}", _FULL_MONTH_NAMES[dt.month])
+        return Path("No_Location", f"{dt.year:04d}", _FULL_MONTH_NAMES[dt.month])
+
+
+class YearEventOrCityStrategy(FolderStrategy):
+    """Album style: YYYY / MM - EventOrCity (AI event > city > MonthName)."""
+
+    name = "year_event_or_city"
+    description = "Year -> Event / City (Album Style: YYYY / MM - EventOrCity)"
+    tooltip = (
+        "Organizes by year and album label: uses AI detected event if available, "
+        "otherwise GPS city name, otherwise month name (e.g., 2025/11 - Pune Trip/)."
+    )
+
+    def compute_relative_folder(
+        self,
+        file_record: FileRecord,
+        metadata: MetadataRecord | None,
+        context: ExportContext,
+        enrichment: EnrichmentResult | None = None,
+    ) -> Path:
+        dt = _extract_dt(metadata)
+        if dt is None:
+            return Path(UNSORTED_NO_DATE_FOLDER)
+
+        prefix = _base_prefix(file_record, metadata, context)
+        event_lbl = (enrichment.event_label.strip() if enrichment else "") or ""
+        city_lbl = ((metadata.location_city if metadata else None) or "").strip()
+        if event_lbl:
+            label = sanitize_windows_name(event_lbl)
+        elif city_lbl:
+            label = sanitize_windows_name(city_lbl)
+        else:
+            label = _FULL_MONTH_NAMES[dt.month].split(" - ", 1)[1]
+        core = Path(f"{dt.year:04d}", sanitize_windows_name(f"{dt.month:02d} - {label}"))
+        return prefix / core if prefix else core
+
+
+class YearMonthDayPlaceStrategy(FolderStrategy):
+    """Daily shoot / event day folders: YYYY / MM - Month / YYYY-MM-DD - City."""
+
+    name = "year_month_day_place"
+    description = "Daily Shoot / Event Day (YYYY / MM - Month / YYYY-MM-DD - City)"
+    tooltip = (
+        "Groups each day's photos/videos into its own folder like "
+        "2025/11 - November/2025-11-08 - Pune/ (omits city when not geotagged)."
+    )
+
+    def compute_relative_folder(
+        self,
+        file_record: FileRecord,
+        metadata: MetadataRecord | None,
+        context: ExportContext,
+        enrichment: EnrichmentResult | None = None,
+    ) -> Path:
+        dt = _extract_dt(metadata)
+        if dt is None:
+            return Path(UNSORTED_NO_DATE_FOLDER)
+
+        prefix = _base_prefix(file_record, metadata, context)
+        city_lbl = ((metadata.location_city if metadata else None) or "").strip()
+        day_str = dt.strftime("%Y-%m-%d")
+        day_folder = f"{day_str} - {sanitize_windows_name(city_lbl)}" if city_lbl else day_str
+        core = Path(f"{dt.year:04d}", _FULL_MONTH_NAMES[dt.month], sanitize_windows_name(day_folder))
+        return prefix / core if prefix else core
+
+
+class YearQuarterStrategy(FolderStrategy):
+    """Compact year/quarter folders: YYYY / Q1 (Jan-Mar) .. Q4 (Oct-Dec)."""
+
+    name = "year_quarter"
+    description = "Year -> Quarter (Compact: YYYY / Q1..Q4)"
+    tooltip = "Compact 4-folder-per-year layout: 2025/Q1 (Jan-Mar)/ through 2025/Q4 (Oct-Dec)/."
+
+    def compute_relative_folder(
+        self,
+        file_record: FileRecord,
+        metadata: MetadataRecord | None,
+        context: ExportContext,
+        enrichment: EnrichmentResult | None = None,
+    ) -> Path:
+        dt = _extract_dt(metadata)
+        if dt is None:
+            return Path(UNSORTED_NO_DATE_FOLDER)
+
+        prefix = _base_prefix(file_record, metadata, context)
+        core = Path(f"{dt.year:04d}", _QUARTER_LABELS[dt.month])
+        return prefix / core if prefix else core
+
+
+def _resolve_platform(file_record: FileRecord, metadata: MetadataRecord | None) -> str:
+    """Resolve safe platform folder name (``Android``, ``iOS``, ``Camera``, ``PC``, etc.)."""
+    raw = (
+        (metadata.device_platform if metadata else "")
+        or file_record.device_platform
+        or ""
+    ).strip()
+    if raw and raw != "Other":
+        return sanitize_windows_name(raw, fallback="Other")
+    from .device_detector import classify_device_platform
+
+    inferred = classify_device_platform(
+        (metadata.normalized_device if metadata else None) or "",
+        (metadata.camera_make if metadata else None) or "",
+        (metadata.camera_model if metadata else None) or "",
+        (metadata.capture_app if metadata else "") or file_record.capture_app,
+    )
+    return sanitize_windows_name(inferred or "Other", fallback="Other")
+
+
+class BucketDeviceYearStrategy(FolderStrategy):
+    """Bucket -> [Platform] -> Device -> Year (Camera_Roll / [Platform] / Device / YYYY)."""
+
+    name = "bucket_device_year"
+    description = "Bucket -> Device -> Year (Camera_Roll / Device / YYYY)"
+    tooltip = (
+        "Groups files by bucket and camera/phone first, then year: "
+        "Camera_Roll/[Platform]/Device/YYYY/, RAW/[Platform]/Device/YYYY/, "
+        "Screenshots/[Platform]/Device/YYYY/, Social_Apps/YYYY/, and Unsorted_NoDate/."
+    )
+
+    def compute_relative_folder(
+        self,
+        file_record: FileRecord,
+        metadata: MetadataRecord | None,
+        context: ExportContext,
+        enrichment: EnrichmentResult | None = None,
+    ) -> Path:
+        dt = _extract_dt(metadata)
+        if dt is None:
+            return Path(UNSORTED_NO_DATE_FOLDER)
+
+        raw_dev = (metadata.normalized_device if metadata else None) or "Unknown"
+        device = sanitize_windows_name(raw_dev, fallback="Unknown")
+        year_str = f"{dt.year:04d}"
+        plat = _resolve_platform(file_record, metadata)
+
+        def _join(bucket: str) -> Path:
+            if context.group_by_platform:
+                return Path(bucket, plat, device, year_str)
+            return Path(bucket, device, year_str)
+
+        if metadata is not None and metadata.is_screenshot:
+            return _join("Screenshots")
+        if file_record.is_downloaded_video or (metadata is not None and metadata.is_downloaded_video):
+            return Path("Downloaded_Videos", year_str)
+        if file_record.category == "raw":
+            return _join("RAW")
+        if (
+            file_record.is_social_media
+            or (metadata is not None and metadata.is_social_media)
+            or _SOCIAL_APP_RE.search(file_record.abs_path)
+            or _SOCIAL_APP_RE.search(raw_dev)
+        ):
+            return Path("Social_Apps", year_str)
+        if context.split_videos and file_record.category == "video":
+            return _join("Videos")
+        return _join("Camera_Roll")
+
+
+class BucketDeviceYearMonthStrategy(FolderStrategy):
+    """Bucket -> [Platform] -> Device -> Year -> Month."""
+
+    name = "bucket_device_year_month"
+    description = "Bucket -> Device -> Year -> Month (Camera_Roll / Device / YYYY / MM - MonthName)"
+    tooltip = (
+        "Groups files by bucket, optional platform (Android/iOS/Camera/PC), device, year, and month: "
+        "Camera_Roll/[Platform]/Device/YYYY/MM - MonthName/, RAW/..., Screenshots/..., Social_Apps/YYYY/MM - MonthName/."
+    )
+
+    def compute_relative_folder(
+        self,
+        file_record: FileRecord,
+        metadata: MetadataRecord | None,
+        context: ExportContext,
+        enrichment: EnrichmentResult | None = None,
+    ) -> Path:
+        dt = _extract_dt(metadata)
+        if dt is None:
+            return Path(UNSORTED_NO_DATE_FOLDER)
+
+        raw_dev = (metadata.normalized_device if metadata else None) or "Unknown"
+        device = sanitize_windows_name(raw_dev, fallback="Unknown")
+        year_str = f"{dt.year:04d}"
+        month_str = _FULL_MONTH_NAMES[dt.month]
+        plat = _resolve_platform(file_record, metadata)
+
+        def _join(bucket: str) -> Path:
+            if context.group_by_platform:
+                return Path(bucket, plat, device, year_str, month_str)
+            return Path(bucket, device, year_str, month_str)
+
+        if metadata is not None and metadata.is_screenshot:
+            return _join("Screenshots")
+        if file_record.is_downloaded_video or (metadata is not None and metadata.is_downloaded_video):
+            return Path("Downloaded_Videos", year_str)
+        if file_record.category == "raw":
+            return _join("RAW")
+        if (
+            file_record.is_social_media
+            or (metadata is not None and metadata.is_social_media)
+            or _SOCIAL_APP_RE.search(file_record.abs_path)
+            or _SOCIAL_APP_RE.search(raw_dev)
+        ):
+            return Path("Social_Apps", year_str, month_str)
+        if context.split_videos and file_record.category == "video":
+            return _join("Videos")
+        return _join("Camera_Roll")
 
 
 def _clean_token(value: str) -> str:
@@ -371,6 +650,12 @@ def default_folder_strategies() -> list[FolderStrategy]:
         DeviceThenDateStrategy(),
         CategoryThenDateStrategy(),
         EventOrDateStrategy(),
+        LocationYearStrategy(),
+        YearEventOrCityStrategy(),
+        YearMonthDayPlaceStrategy(),
+        YearQuarterStrategy(),
+        BucketDeviceYearStrategy(),
+        BucketDeviceYearMonthStrategy(),
     ]
 
 

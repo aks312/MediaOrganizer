@@ -223,8 +223,8 @@ class PreviewPane(QFrame):
                 self._image_label.setText("Loading preview...")
                 worker = ThumbnailWorker(abs_path, max_size=360)
                 self._active_thumb_workers.add(worker)
-                worker.signals.loaded.connect(self._on_thumbnail_loaded)
-                worker.signals.finished.connect(self._active_thumb_workers.discard)
+                worker.signals.loaded.connect(self._on_thumbnail_loaded, Qt.ConnectionType.QueuedConnection)
+                worker.signals.finished.connect(self._on_thumb_finished, Qt.ConnectionType.QueuedConnection)
                 self._pool.start(worker)
         elif category == "video":
             self._image_label.clear()
@@ -266,6 +266,8 @@ class PreviewPane(QFrame):
                 f"Screenshot: YES (score {float(detail.get('screenshot_score') or 0):.2f}) "
                 f"signals={detail.get('screenshot_signals_json') or '{}'}"
             )
+        if detail.get("is_junk"):
+            lines.append(f"Junk Status: YES (reason: {detail.get('junk_reason') or 'junk'})")
         if detail.get("ai_caption"):
             lines.append(f"\nAI Caption: {detail['ai_caption']}")
         if detail.get("ai_tags_json"):
@@ -299,6 +301,9 @@ class PreviewPane(QFrame):
         )
         if self._on_override_saved is not None:
             self._on_override_saved(self._active_file_id)
+
+    def _on_thumb_finished(self, worker: object) -> None:
+        self._active_thumb_workers.discard(worker)  # type: ignore[arg-type]
 
     def _on_thumbnail_loaded(self, path: str, image: object) -> None:
         if isinstance(image, QImage) and not image.isNull():

@@ -281,7 +281,7 @@ class GeminiEnricher:
         *,
         api_key: str,
         model_name: str = "gemini-2.5-flash",
-        batch_chunk_size: int = 30,
+        batch_chunk_size: int = 25,
         client: Any | None = None,
         max_retries: int = 3,
         base_backoff_sec: float = 1.0,
@@ -290,7 +290,7 @@ class GeminiEnricher:
         self._db = db
         self._api_key = api_key
         self.model_name = model_name
-        self.batch_chunk_size = max(1, min(50, int(batch_chunk_size)))
+        self.batch_chunk_size = max(1, min(40, int(batch_chunk_size)))
         self._client = client
         self._max_retries = max(0, max_retries)
         self._base_backoff_sec = max(0.0, base_backoff_sec)
@@ -310,10 +310,12 @@ class GeminiEnricher:
         max_items: int | None = None,
         scope: str = "all_unenriched",
         include_failed: bool = True,
+        target_file_ids: list[int] | None = None,
+        force_reanalyze: bool = False,
     ) -> AiEstimate:
         """Estimate unique uncached items, batch calls, text tokens, and rough USD cost."""
-        rows = self._select_unique_candidates(scope=scope)
-        cached_hashes = set(self._db.get_enrichment_map().keys())
+        rows = self._select_unique_candidates(scope=scope, target_file_ids=target_file_ids)
+        cached_hashes = set() if force_reanalyze else set(self._db.get_enrichment_map().keys())
         failed_hashes = self._db.get_ai_failed_hashes() if not include_failed else set()
         already = 0
         pending = 0
@@ -321,7 +323,7 @@ class GeminiEnricher:
             h = str(row.get("blake3_hash") or "")
             if h and h in cached_hashes:
                 already += 1
-            elif h and h in failed_hashes:
+            elif h and h in failed_hashes and not force_reanalyze:
                 continue
             else:
                 pending += 1
@@ -339,35 +341,47 @@ class GeminiEnricher:
             est_cost_usd=estimate_usd_cost(est_in, est_out, self.model_name),
         )
 
-    def _select_unique_candidates(self, *, scope: str = "all_unenriched") -> list[dict[str, Any]]:
-        clauses = ["f.is_junk = 0", "f.category IN ('photo', 'video', 'raw')"]
-        if scope == "photos_only":
-            clauses.append("f.category = 'photo'")
-        elif scope == "ambiguous":
-            clauses.append(
-                "((COALESCE(m.screenshot_score, 0) >= 0.25 AND COALESCE(m.screenshot_score, 0) < 0.80) "
-                "OR COALESCE(m.normalized_device, 'Unknown') IN ('Unknown', ''))"
-            )
-        elif scope == "geotagged_no_caption":
-            clauses.append("m.gps_lat IS NOT NULL AND (ai.caption IS NULL OR ai.caption = '')")
+    def _select_unique_candidates(
+        self,
+        *,
+        scope: str = "all_unenriched",
+        target_file_ids: list[int] | None = None,
+    ) -> list[dict[str, Any]]:
+        if target_file_ids is not None:
+            rows = self._db.fetch_ai_candidates_by_ids(target_file_ids)
+        else:
+            clauses = [
+                "f.is_junk = 0",
+                "COALESCE(f.deleted_after_export, 0) = 0",
+                "f.category IN ('photo', 'video', 'raw')",
+            ]
+            if scope == "photos_only":
+                clauses.append("f.category = 'photo'")
+            elif scope == "ambiguous":
+                clauses.append(
+                    "((COALESCE(m.screenshot_score, 0) >= 0.25 AND COALESCE(m.screenshot_score, 0) < 0.80) "
+                    "OR COALESCE(m.normalized_device, 'Unknown') IN ('Unknown', ''))"
+                )
+            elif scope == "geotagged_no_caption":
+                clauses.append("m.gps_lat IS NOT NULL AND (ai.caption IS NULL OR ai.caption = '')")
 
-        sql = f"""
-            SELECT
-                f.id, f.abs_path, f.file_name, f.extension, f.category,
-                f.file_size, f.blake3_hash, f.pair_group_id,
-                m.capture_date, m.date_source, m.normalized_device,
-                m.width, m.height, m.duration_sec,
-                m.is_screenshot, m.screenshot_score,
-                m.location_place, m.location_city, m.location_district,
-                m.location_state, m.location_country, m.raw_exif_json
-            FROM files f
-            LEFT JOIN media_metadata m ON m.file_id = f.id
-            LEFT JOIN ai_enrichment ai ON ai.blake3_hash = f.blake3_hash
-            WHERE {' AND '.join(clauses)}
-            ORDER BY COALESCE(m.capture_date, '') ASC, f.id ASC
-        """
-        with self._db.read_connection() as conn:
-            rows = [dict(r) for r in conn.execute(sql).fetchall()]
+            sql = f"""
+                SELECT
+                    f.id, f.abs_path, f.file_name, f.extension, f.category,
+                    f.file_size, f.blake3_hash, f.pair_group_id,
+                    m.capture_date, m.date_source, m.normalized_device,
+                    m.width, m.height, m.duration_sec,
+                    m.is_screenshot, m.screenshot_score,
+                    m.location_place, m.location_city, m.location_district,
+                    m.location_state, m.location_country, m.raw_exif_json
+                FROM files f
+                LEFT JOIN media_metadata m ON m.file_id = f.id
+                LEFT JOIN ai_enrichment ai ON ai.blake3_hash = f.blake3_hash
+                WHERE {' AND '.join(clauses)}
+                ORDER BY COALESCE(m.capture_date, '') ASC, f.id ASC
+            """
+            with self._db.read_connection() as conn:
+                rows = [dict(r) for r in conn.execute(sql).fetchall()]
 
         seen_hashes: set[str] = set()
         unique: list[dict[str, Any]] = []
@@ -417,29 +431,150 @@ class GeminiEnricher:
                 raise
         raise RuntimeError("Exceeded retry loop unexpectedly.")
 
+    def _process_batch_with_split(
+        self,
+        client: Any,
+        batch_rows: list[dict[str, Any]],
+        cached: set[str],
+        *,
+        force_reanalyze: bool,
+        cancel_event: threading.Event | None,
+    ) -> tuple[int, int, int, int, int, int]:
+        """Process a metadata batch; auto-splits in half on malformed/truncated JSON errors.
+
+        Returns:
+            Tuple ``(enriched, errors, retries, in_tokens, out_tokens, api_calls)``.
+        """
+        if cancel_event is not None and cancel_event.is_set():
+            raise JobCancelledError("AI enrichment cancelled.")
+
+        payload = [build_metadata_payload(r) for r in batch_rows]
+        row_by_id = {p["id"]: r for p, r in zip(payload, batch_rows, strict=True)}
+        api_calls = 0
+        retries_used = 0
+        try:
+            api_calls += 1
+            response, retries_used = self._call_batch_with_retry(client, payload)
+            blocked_reason = _check_safety_blocked(response)
+            if blocked_reason:
+                raise ValueError(blocked_reason)
+            parsed_items = parse_batch_enrichment_json(getattr(response, "text", None) or "")
+        except (json.JSONDecodeError, ValueError) as exc:
+            # Auto-split malformed/truncated JSON batches in half before recording errors.
+            if len(batch_rows) > 1 and "blocked" not in str(exc).lower():
+                mid = len(batch_rows) // 2
+                logger.warning(
+                    "Malformed/truncated AI JSON for batch of %d items (%s); splitting into %d + %d.",
+                    len(batch_rows),
+                    exc,
+                    mid,
+                    len(batch_rows) - mid,
+                )
+                l_res = self._process_batch_with_split(
+                    client, batch_rows[:mid], cached, force_reanalyze=force_reanalyze, cancel_event=cancel_event
+                )
+                r_res = self._process_batch_with_split(
+                    client, batch_rows[mid:], cached, force_reanalyze=force_reanalyze, cancel_event=cancel_event
+                )
+                return (
+                    l_res[0] + r_res[0],
+                    l_res[1] + r_res[1],
+                    retries_used + l_res[2] + r_res[2],
+                    l_res[3] + r_res[3],
+                    l_res[4] + r_res[4],
+                    api_calls + l_res[5] + r_res[5],
+                )
+            for pid, failed_row in row_by_id.items():
+                self._db.record_ai_error(
+                    pid,
+                    str(failed_row.get("abs_path") or ""),
+                    self.model_name,
+                    str(exc),
+                )
+            logger.warning("Metadata AI batch (%d items) failed: %s", len(batch_rows), exc)
+            return 0, len(batch_rows), retries_used, 0, 0, api_calls
+        except Exception as exc:
+            for pid, failed_row in row_by_id.items():
+                self._db.record_ai_error(
+                    pid,
+                    str(failed_row.get("abs_path") or ""),
+                    self.model_name,
+                    str(exc),
+                )
+            logger.warning("Metadata AI batch (%d items) failed: %s", len(batch_rows), exc)
+            return 0, len(batch_rows), retries_used, 0, 0, api_calls
+
+        usage = getattr(response, "usage_metadata", None)
+        in_tok = int(getattr(usage, "prompt_token_count", 0) or 0)
+        out_tok = int(getattr(usage, "candidates_token_count", 0) or 0)
+        per_in = in_tok // max(1, len(parsed_items))
+        per_out = out_tok // max(1, len(parsed_items))
+        matched_ids: set[str] = set()
+        enriched = 0
+        errors = 0
+
+        for entry in parsed_items:
+            eid = entry["id"]
+            if eid not in row_by_id:
+                continue
+            matched_ids.add(eid)
+            self._db.upsert_enrichment(
+                EnrichmentResult(
+                    blake3_hash=eid,
+                    model_name=self.model_name,
+                    caption=entry["summary_caption"],
+                    tags=tuple(entry["tags"]),
+                    category=entry["scene_category"],
+                    event_label=entry["detected_event"],
+                    scene_type=entry["scene_category"],
+                    normalized_device_ai=entry["normalized_device_ai"],
+                    is_screenshot_ai=entry["is_screenshot_ai"],
+                    is_junk_ai=entry["is_junk_ai"],
+                    raw_response=entry["raw"],
+                    input_tokens=per_in,
+                    output_tokens=per_out,
+                ),
+                reset_suggestions_applied=force_reanalyze,
+            )
+            cached.add(eid)
+            enriched += 1
+
+        for pid, missing_row in row_by_id.items():
+            if pid not in matched_ids:
+                errors += 1
+                self._db.record_ai_error(
+                    pid,
+                    str(missing_row.get("abs_path") or ""),
+                    self.model_name,
+                    "Item omitted from Gemini batch JSON response.",
+                )
+        return enriched, errors, retries_used, in_tok, out_tok, api_calls
+
     def run(
         self,
         *,
         max_items: int = 200,
         scope: str = "all_unenriched",
         include_failed: bool = True,
+        target_file_ids: list[int] | None = None,
+        force_reanalyze: bool = False,
         pause_controller: PauseController | None = None,
         cancel_event: threading.Event | None = None,
         progress_cb: Callable[[ProgressSnapshot], None] | None = None,
     ) -> AiEnrichSummary:
-        """Enrich up to ``max_items`` unenriched unique items using ONLY SQLite text metadata."""
-        candidates = self._select_unique_candidates(scope=scope)
-        cached = set(self._db.get_enrichment_map().keys())
-        skip_failed = self._db.get_ai_failed_hashes() if not include_failed else set()
+        """Enrich up to ``max_items`` unique items using ONLY SQLite text metadata."""
+        candidates = self._select_unique_candidates(scope=scope, target_file_ids=target_file_ids)
+        cached = set() if force_reanalyze else set(self._db.get_enrichment_map().keys())
+        skip_failed = self._db.get_ai_failed_hashes() if (not include_failed and not force_reanalyze) else set()
 
         pending_rows: list[dict[str, Any]] = []
         cached_skipped = 0
         for row in candidates:
             h = row.get("blake3_hash")
-            if h and str(h) in cached:
+            if not force_reanalyze and h and str(h) in cached:
                 cached_skipped += 1
                 continue
-            if h and str(h) in skip_failed:
+            if not force_reanalyze and h and str(h) in skip_failed:
                 continue
             pending_rows.append(row)
             if len(pending_rows) >= max_items:
@@ -465,84 +600,37 @@ class GeminiEnricher:
                 elif cancel_event is not None and cancel_event.is_set():
                     raise JobCancelledError("AI enrichment cancelled.")
 
-                # Double-check against live DB/cached set right before every API call.
-                live_cached = set(self._db.get_enrichment_map().keys()) | cached
                 raw_chunk = pending_rows[start : start + self.batch_chunk_size]
-                batch_rows = [
-                    r for r in raw_chunk if not (r.get("blake3_hash") and str(r["blake3_hash"]) in live_cached)
-                ]
-                if not batch_rows:
-                    cached_skipped += len(raw_chunk)
-                    continue
-                payload = [build_metadata_payload(r) for r in batch_rows]
-                row_by_id = {p["id"]: r for p, r in zip(payload, batch_rows, strict=True)}
+                if force_reanalyze:
+                    batch_rows = raw_chunk
+                else:
+                    # Double-check live DB/cached set right before every API call.
+                    live_cached = set(self._db.get_enrichment_map().keys()) | cached
+                    batch_rows = [
+                        r
+                        for r in raw_chunk
+                        if not (r.get("blake3_hash") and str(r["blake3_hash"]) in live_cached)
+                    ]
+                    if not batch_rows:
+                        cached_skipped += len(raw_chunk)
+                        continue
 
-                try:
-                    api_calls += 1
-                    response, retries_used = self._call_batch_with_retry(client, payload)
-                    retries_total += retries_used
-                    blocked_reason = _check_safety_blocked(response)
-                    if blocked_reason:
-                        raise ValueError(blocked_reason)
-
-                    parsed_items = parse_batch_enrichment_json(getattr(response, "text", None) or "")
-                    usage = getattr(response, "usage_metadata", None)
-                    in_tok = int(getattr(usage, "prompt_token_count", 0) or 0)
-                    out_tok = int(getattr(usage, "candidates_token_count", 0) or 0)
-                    in_tok_total += in_tok
-                    out_tok_total += out_tok
-
-                    per_in = in_tok // max(1, len(parsed_items))
-                    per_out = out_tok // max(1, len(parsed_items))
-                    matched_ids: set[str] = set()
-                    for entry in parsed_items:
-                        eid = entry["id"]
-                        if eid not in row_by_id:
-                            continue
-                        matched_ids.add(eid)
-                        self._db.upsert_enrichment(
-                            EnrichmentResult(
-                                blake3_hash=eid,
-                                model_name=self.model_name,
-                                caption=entry["summary_caption"],
-                                tags=tuple(entry["tags"]),
-                                category=entry["scene_category"],
-                                event_label=entry["detected_event"],
-                                scene_type=entry["scene_category"],
-                                normalized_device_ai=entry["normalized_device_ai"],
-                                is_screenshot_ai=entry["is_screenshot_ai"],
-                                is_junk_ai=entry["is_junk_ai"],
-                                raw_response=entry["raw"],
-                                input_tokens=per_in,
-                                output_tokens=per_out,
-                            )
-                        )
-                        cached.add(eid)
-                        enriched += 1
-
-                    # Record missing items inside the batch cleanly.
-                    for pid, missing_row in row_by_id.items():
-                        if pid not in matched_ids:
-                            errors += 1
-                            self._db.record_ai_error(
-                                pid,
-                                str(missing_row.get("abs_path") or ""),
-                                self.model_name,
-                                "Item omitted from Gemini batch JSON response.",
-                            )
-                except Exception as exc:
-                    for pid, failed_row in row_by_id.items():
-                        errors += 1
-                        self._db.record_ai_error(
-                            pid,
-                            str(failed_row.get("abs_path") or ""),
-                            self.model_name,
-                            str(exc),
-                        )
-                    logger.warning("Metadata AI batch (%d items) failed: %s", len(batch_rows), exc)
+                b_enr, b_err, b_ret, b_in, b_out, b_calls = self._process_batch_with_split(
+                    client,
+                    batch_rows,
+                    cached,
+                    force_reanalyze=force_reanalyze,
+                    cancel_event=cancel_event,
+                )
+                enriched += b_enr
+                errors += b_err
+                retries_total += b_ret
+                in_tok_total += b_in
+                out_tok_total += b_out
+                api_calls += b_calls
 
                 if progress_cb is not None:
-                    done = min(total, start + len(batch_rows))
+                    done = min(total, start + len(raw_chunk))
                     progress_cb(
                         ProgressSnapshot(
                             stage="ai_enrich",
@@ -577,7 +665,7 @@ class GeminiEnricher:
 class AiSuggestion:
     """Single actionable AI suggestion awaiting user review before modifying SQLite."""
 
-    kind: str  # "screenshot" | "junk" | "device"
+    kind: str  # "screenshot" | "junk" | "device" | "event"
     file_id: int
     blake3_hash: str
     file_name: str
@@ -593,11 +681,22 @@ class AiSuggestionsBundle:
     screenshots: list[AiSuggestion]
     junk: list[AiSuggestion]
     devices: list[AiSuggestion]
+    events: list[AiSuggestion]
     similar_groups: list[tuple[str, int, list[tuple[int, int]]]]
 
     @property
+    def actionable_rows(self) -> list[AiSuggestion]:
+        return [*self.screenshots, *self.junk, *self.devices, *self.events]
+
+    @property
     def total_count(self) -> int:
-        return len(self.screenshots) + len(self.junk) + len(self.devices) + len(self.similar_groups)
+        return (
+            len(self.screenshots)
+            + len(self.junk)
+            + len(self.devices)
+            + len(self.events)
+            + len(self.similar_groups)
+        )
 
 
 def _is_weak_device(current_device: str) -> bool:
@@ -612,8 +711,12 @@ def _is_weak_device(current_device: str) -> bool:
     } or low.startswith("sm-") or low.startswith("iphone1")
 
 
-def build_ai_suggestions(db: DatabaseManager) -> AiSuggestionsBundle:
-    """Compute actionable, unapplied AI suggestions strictly from SQLite (never touches files)."""
+def get_pending_ai_suggestions(db: DatabaseManager) -> AiSuggestionsBundle:
+    """Single unified source of truth for AI Suggestions button count AND dialog rows.
+
+    Strictly DB-only (never touches files or runs ``build_export_plan()``).
+    Hard guard: NEVER suggests marking a screenshot as junk.
+    """
     from collections import defaultdict
 
     with db.read_connection() as conn:
@@ -632,11 +735,12 @@ def build_ai_suggestions(db: DatabaseManager) -> AiSuggestionsBundle:
                 FROM files f
                 JOIN ai_enrichment ai ON ai.blake3_hash = f.blake3_hash
                 LEFT JOIN media_metadata m ON m.file_id = f.id
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM dedup_members dm
-                    JOIN dedup_groups dg ON dg.id = dm.group_id
-                    WHERE dm.file_id = f.id AND dg.group_type = 'exact' AND dm.is_keeper = 0
-                )
+                WHERE COALESCE(f.deleted_after_export, 0) = 0
+                  AND NOT EXISTS (
+                      SELECT 1 FROM dedup_members dm
+                      JOIN dedup_groups dg ON dg.id = dm.group_id
+                      WHERE dm.file_id = f.id AND dg.group_type = 'exact' AND dm.is_keeper = 0
+                  )
                 ORDER BY f.id ASC
                 """
             ).fetchall()
@@ -645,6 +749,7 @@ def build_ai_suggestions(db: DatabaseManager) -> AiSuggestionsBundle:
     screenshots: list[AiSuggestion] = []
     junk: list[AiSuggestion] = []
     devices: list[AiSuggestion] = []
+    events: list[AiSuggestion] = []
     by_burst_key: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
     by_stem_diff_size: dict[str, list[dict[str, Any]]] = defaultdict(list)
 
@@ -653,9 +758,11 @@ def build_ai_suggestions(db: DatabaseManager) -> AiSuggestionsBundle:
         digest = str(r["blake3_hash"] or "")
         fname = str(r["file_name"] or "")
         applied = bool(r["suggestions_applied"])
+        is_shot_now = bool(int(r["is_screenshot"]))
+        is_shot_ai = r["is_screenshot_ai"] == 1
 
         if not applied:
-            if r["is_screenshot_ai"] == 1 and not int(r["is_screenshot"]):
+            if is_shot_ai and not is_shot_now:
                 screenshots.append(
                     AiSuggestion(
                         kind="screenshot",
@@ -667,7 +774,8 @@ def build_ai_suggestions(db: DatabaseManager) -> AiSuggestionsBundle:
                         reason=str(r["caption"] or r["scene_category"] or "AI detected UI screenshot"),
                     )
                 )
-            if r["is_junk_ai"] == 1 and not int(r["is_junk"]):
+            # Hard Guard: NEVER suggest marking a screenshot (current or AI-flagged) as junk!
+            if r["is_junk_ai"] == 1 and not int(r["is_junk"]) and not is_shot_now and not is_shot_ai:
                 junk.append(
                     AiSuggestion(
                         kind="junk",
@@ -693,10 +801,26 @@ def build_ai_suggestions(db: DatabaseManager) -> AiSuggestionsBundle:
                         reason="Cleaner human-readable device name from metadata",
                     )
                 )
+            event_lbl = str(r["event_label"] or "").strip()
+            scene_cat = str(r["scene_category"] or "").strip()
+            if event_lbl and scene_cat not in {"", "other"}:
+                events.append(
+                    AiSuggestion(
+                        kind="event",
+                        file_id=fid,
+                        blake3_hash=digest,
+                        file_name=fname,
+                        current_value="Unreviewed",
+                        suggested_value=f"{event_lbl} ({scene_cat})",
+                        reason=str(r["caption"] or "Detected event / scene label (stored in DB & exported XMP)"),
+                    )
+                )
 
         if not int(r["is_junk"]):
             cap_min = str(r["capture_date"] or "")[:16]
-            dev_key = (ai_dev if (ai_dev := str(r["normalized_device_ai"] or "").strip()) else str(r["normalized_device"] or "")).lower()
+            dev_key = (
+                ai_dev if (ai_dev := str(r["normalized_device_ai"] or "").strip()) else str(r["normalized_device"] or "")
+            ).lower()
             event_or_cap = str(r["event_label"] or r["caption"] or "").strip().lower()[:40]
             if cap_min and dev_key and event_or_cap:
                 by_burst_key[(cap_min, dev_key, event_or_cap)].append(r)
@@ -734,7 +858,12 @@ def build_ai_suggestions(db: DatabaseManager) -> AiSuggestionsBundle:
                     )
                 )
 
-    return AiSuggestionsBundle(screenshots, junk, devices, similar_groups)
+    return AiSuggestionsBundle(screenshots, junk, devices, events, similar_groups)
+
+
+def build_ai_suggestions(db: DatabaseManager) -> AiSuggestionsBundle:
+    """Backward-compatible alias for :func:`get_pending_ai_suggestions`."""
+    return get_pending_ai_suggestions(db)
 
 
 def apply_ai_suggestions(
@@ -742,30 +871,132 @@ def apply_ai_suggestions(
     selected: list[AiSuggestion],
     *,
     similar_groups: list[tuple[str, int, list[tuple[int, int]]]] | None = None,
-) -> int:
-    """Apply user-selected AI suggestions in SQLite (NEVER deletes or modifies source files)."""
+) -> tuple[int, list[int]]:
+    """Apply user-selected AI suggestions in SQLite (NEVER deletes or modifies source files).
+
+    Returns:
+        Tuple ``(applied_count, affected_file_ids)``.
+    """
     applied_hashes: list[str] = []
+    affected_ids: set[int] = set()
     count = 0
     for s in selected:
         if s.kind == "screenshot":
             db.apply_manual_override(s.file_id, is_screenshot=True)
+            affected_ids.add(s.file_id)
         elif s.kind == "junk":
             db.apply_manual_override(s.file_id, is_junk=True)
+            affected_ids.add(s.file_id)
         elif s.kind == "device":
             db.apply_manual_override(s.file_id, normalized_device=s.suggested_value)
+            affected_ids.add(s.file_id)
+        elif s.kind == "event":
+            # Event/scene label is already stored in ai_enrichment; mark reviewed.
+            affected_ids.add(s.file_id)
         if s.blake3_hash:
             applied_hashes.append(s.blake3_hash)
         count += 1
 
     if similar_groups:
-        with db.read_connection() as conn:
-            sizes = {
-                int(r["id"]): int(r["file_size"])
-                for r in conn.execute("SELECT id, file_size FROM files").fetchall()
-            }
+        all_member_ids = [fid for _, _, members in similar_groups for fid, _ in members]
+        files = db.fetch_files_by_ids(all_member_ids)
+        sizes = {int(f.id): int(f.file_size) for f in files if f.id is not None}
         db.replace_dedup_groups("ai_similar", similar_groups, sizes)
         count += len(similar_groups)
 
     if applied_hashes:
         db.mark_ai_suggestions_applied(list(set(applied_hashes)))
-    return count
+    return count, sorted(affected_ids)
+
+
+@dataclass(slots=True, frozen=True)
+class AiDeviceSuggestion:
+    """Structured metadata-only AI suggestion for a distinct unknown/raw device string."""
+
+    raw_device: str
+    canonical_name: str
+    platform_category: str  # Android | iOS | Camera | PC | Action_Cam | Drone | Other
+    is_app_not_hardware: bool
+    confidence: str
+    reason: str
+
+
+_DEVICE_RESOLVER_PROMPT = (
+    "You are normalizing camera/phone device identifiers for a personal photo catalog using ONLY text metadata "
+    "(distinct raw Make/Model/Software strings and sample parent folder names). Never invent models. "
+    "Return a JSON array where each element matches:\n"
+    "{\n"
+    '  "raw_device": "<exact raw_device from input>",\n'
+    '  "canonical_name": "<clean human name, e.g. ASUS ZenFone 5Z or Sony ILCE-3000>",\n'
+    '  "platform_category": "<Android|iOS|Camera|PC|Action_Cam|Drone|Other>",\n'
+    '  "is_app_not_hardware": true|false,\n'
+    '  "confidence": "<high|medium|low>",\n'
+    '  "reason": "<brief explanation>"\n'
+    "}"
+)
+
+
+def resolve_devices_with_ai(
+    distinct_rows: list[dict[str, Any]],
+    *,
+    api_key: str,
+    model_name: str = "gemini-2.5-flash",
+    client: Any | None = None,
+) -> list[AiDeviceSuggestion]:
+    """Identify distinct unknown/raw device strings in 1 cheap text-only Gemini call (ZERO images)."""
+    if not distinct_rows:
+        return []
+    payload = [
+        {
+            "raw_device": str(r.get("device_name") or r.get("raw_device") or "Unknown"),
+            "sample_make_model": str(r.get("sample_raw_tags") or ""),
+            "sample_folders": str(r.get("sample_folders") or ""),
+            "file_count": int(r.get("file_count") or 0),
+        }
+        for r in distinct_rows[:60]
+    ]
+    if client is None:
+        from google import genai
+
+        client = genai.Client(api_key=api_key)
+    from google.genai import types
+
+    prompt = _DEVICE_RESOLVER_PROMPT + "\n\nDistinct device rows JSON:\n" + json.dumps(payload, ensure_ascii=False)
+    response = client.models.generate_content(
+        model=model_name,
+        contents=prompt,
+        config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.1),
+    )
+    blocked = _check_safety_blocked(response)
+    if blocked:
+        raise ValueError(blocked)
+    cleaned = (getattr(response, "text", None) or "").strip()
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
+        cleaned = "\n".join(lines[1:-1] if lines and lines[-1].strip() == "```" else lines[1:]).strip()
+    data = json.loads(cleaned)
+    if not isinstance(data, list):
+        raise ValueError("AI device resolver response was not a JSON array.")
+    valid_platforms = {"Android", "iOS", "Camera", "PC", "Action_Cam", "Drone", "Other"}
+    out: list[AiDeviceSuggestion] = []
+    for entry in data:
+        if not isinstance(entry, dict):
+            continue
+        raw_dev = str(entry.get("raw_device") or "").strip()
+        canon = str(entry.get("canonical_name") or "").strip()
+        plat = str(entry.get("platform_category") or "Other").strip()
+        if plat not in valid_platforms:
+            plat = "Other"
+        if not raw_dev or not canon:
+            continue
+        out.append(
+            AiDeviceSuggestion(
+                raw_device=raw_dev,
+                canonical_name=canon,
+                platform_category=plat,
+                is_app_not_hardware=bool(entry.get("is_app_not_hardware")),
+                confidence=str(entry.get("confidence") or "medium").lower(),
+                reason=str(entry.get("reason") or ""),
+            )
+        )
+    return out

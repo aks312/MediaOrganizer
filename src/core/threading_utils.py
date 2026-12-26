@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -120,3 +121,39 @@ class ProgressSnapshot:
         if self.total <= 0:
             return 0.0
         return min(100.0, (self.current / self.total) * 100.0)
+
+
+_TERMINAL_PROGRESS_STAGES = frozenset({"cancelled", "plan_done", "done", "error", "failed"})
+
+
+class ThrottledProgressEmitter:
+    """Rate-limits worker progress callbacks to at most ``1000 / min_interval_ms`` Hz.
+
+    Always emits final (100%) and terminal-stage snapshots immediately so the UI
+    never misses completion.
+    """
+
+    def __init__(
+        self,
+        callback: Callable[[ProgressSnapshot], None],
+        *,
+        min_interval_ms: int = 100,
+    ) -> None:
+        self._callback = callback
+        self._min_interval_sec = max(0.0, float(min_interval_ms) / 1000.0)
+        self._lock = threading.Lock()
+        self._last_emit = -1e9
+
+    def __call__(self, snap: ProgressSnapshot) -> None:
+        is_final = (
+            (snap.total > 0 and snap.current >= snap.total)
+            or snap.stage in _TERMINAL_PROGRESS_STAGES
+        )
+        now = time.monotonic()
+        should_emit = False
+        with self._lock:
+            if is_final or (now - self._last_emit) >= self._min_interval_sec:
+                self._last_emit = now
+                should_emit = True
+        if should_emit:
+            self._callback(snap)

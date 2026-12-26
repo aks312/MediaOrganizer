@@ -11,7 +11,13 @@ These constraints are safety invariants. No feature, optimization, or refactor m
 
 ## 2. Zero Silent Data Loss
 
-- Exact duplicate detection (`blake3`) may skip copying redundant copies during export, **never** delete originals from source folders.
+- Exact duplicate detection (`blake3`) may skip copying redundant copies during export, **never** delete originals automatically from source folders.
+- **Explicit Post-Export Duplicate Cleanup Exception (Iteration 006):** Scanning and exporting remain 100% read-only. Only when the user **explicitly initiates** Post-Export Duplicate Cleanup inside the **Duplicates** tab may redundant copies be moved to the **Windows Recycle Bin** — never permanent `os.remove()` — and strictly after **all 5 hard safety locks pass per file**:
+  1. Explicit user confirmation checkbox (`I understand these verified duplicate copies will be moved to the Windows Recycle Bin`).
+  2. Exact BLAKE3 duplicate **non-keeper** only (`group_type = 'exact'`, `is_keeper = 0`) — never keepers, unique copies, or near-duplicates.
+  3. Live SQLite proof of `verified_copy_hash_match = 1` in `export_items`.
+  4. Live disk verification on the exported destination copy immediately prior to recycling (exists on disk + matching size + optional BLAKE3 / post-XMP / partial hash check). Unplugged or missing destination drives immediately block recycling.
+  5. **Windows Recycle Bin only** via `send2trash` (refuses silent permanent deletion if a volume has no Recycle Bin).
 - Export MUST default to **Dry-Run / Preview** before real copying.
 - Destination collisions MUST NEVER overwrite an existing file silently:
   - If destination exists with identical BLAKE3 hash -> mark as `skipped_identical`.

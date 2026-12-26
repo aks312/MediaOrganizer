@@ -80,6 +80,27 @@ See `bin/README.md` for download and staging instructions.
    - `release/MediaVault-portable-win64.zip`
 3. Install **Inno Setup 6** and compile `installer.iss` to produce the Windows setup executable in `release/`.
 
+## Multiple / Isolated Libraries (Portable Mode & `--data-dir`)
+
+By default, MediaVault stores `mediavault.db`, `settings.json`, and `logs/` under `%LOCALAPPDATA%\MediaVault\`. Your saved Gemini API key stays securely shared in Windows Credential Manager (`keyring`) across all profiles.
+
+To run a completely separate library (for example, a family member's archive) in 10 seconds, use **either** option:
+
+### Option A — Shortcut / `.bat` Launcher (`--data-dir` + `--name`)
+
+Create a `.bat` file (e.g., `MediaVault-Sister.bat`):
+
+```bat
+@echo off
+start "" "C:\Path\To\MediaVault\MediaVault.exe" --data-dir "H:\Sister_Media_Catalog" --name "Sister"
+```
+
+### Option B — Automatic Portable Mode (`portable.flag`)
+
+Copy the `MediaVault\` folder anywhere (e.g., an external SSD) and create an empty text file named `portable.flag` right next to `MediaVault.exe`. MediaVault will automatically store `mediavault.db`, `settings.json`, and `logs/` inside `<app_dir>\data\`.
+
+Optionally put a single label line inside `portable.flag` (e.g., `Sister Media`) to show `MediaVault [Sister Media]` in the window title and `Profile: Sister Media` in the sidebar.
+
 ## Troubleshooting
 
 - **ExifTool shows "Not Found" on Dashboard:** Download the official Windows ExifTool package, rename `exiftool(-k).exe` to `exiftool.exe` (keeping `exiftool_files/` alongside it), and place them in `bin/` or configure the path in **Settings**. MediaVault still runs using `Pillow`/`piexif` fallback for common image formats.

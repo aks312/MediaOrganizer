@@ -9,7 +9,9 @@ bin_dir = project_root / "bin"
 
 # Note: Portable external binaries in .\bin (exiftool.exe, exiftool_files/, ffprobe.exe, ffmpeg.exe)
 # are mirrored once into dist\MediaVault\bin\ by build.bat instead of being duplicated inside _internal\.
-datas = []
+datas = [
+    (str(project_root / "assets"), "assets"),
+]
 
 hiddenimports = [
     "blake3",
@@ -26,6 +28,7 @@ hiddenimports = [
     "win32ctypes.core",
     "google.genai",
     "google.genai.types",
+    "send2trash",
 ]
 
 a = Analysis(
@@ -58,6 +61,7 @@ exe = EXE(
     upx=False,
     console=False,
     disable_windowed_traceback=False,
+    icon=str(project_root / "assets" / "mediavault.ico"),
 )
 
 coll = COLLECT(

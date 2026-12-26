@@ -20,6 +20,7 @@ from src.core.threading_utils import (
     JobCancelledError,
     PauseController,
     ProgressSnapshot,
+    ThrottledProgressEmitter,
 )
 
 logger = get_logger(__name__)
@@ -60,11 +61,12 @@ class TaskWorker(QRunnable):
     @Slot()
     def run(self) -> None:
         try:
-            def _emit_progress(snap: ProgressSnapshot) -> None:
+            def _raw_emit(snap: ProgressSnapshot) -> None:
                 with contextlib.suppress(RuntimeError):
                     self.signals.progress.emit(snap)
 
-            res = self._fn(self._pause, self._cancel, _emit_progress)
+            throttled_emit = ThrottledProgressEmitter(_raw_emit, min_interval_ms=100)
+            res = self._fn(self._pause, self._cancel, throttled_emit)
             if self._cancel.is_set():
                 with contextlib.suppress(RuntimeError):
                     self.signals.cancelled.emit()
@@ -161,6 +163,43 @@ class ThumbnailLruCache:
     def __len__(self) -> int:
         with self._lock:
             return len(self._data)
+
+
+class AsyncQuerySignals(QObject):
+    """Signals delivered from lightweight background DB read queries."""
+
+    loaded = Signal(int, object)  # (request_id, payload)
+    failed = Signal(int, str)  # (request_id, error_message)
+    finished = Signal(object)  # (AsyncQueryLoader,)
+
+
+class AsyncQueryLoader(QRunnable):
+    """GC-safe background SQLite reader tagged with a monotonic ``request_id``.
+
+    Views hold active loaders in a set until ``finished`` fires and ignore any
+    response whose ``request_id`` is older than the view's latest issued request.
+    """
+
+    def __init__(self, request_id: int, fn: Callable[[], Any]) -> None:
+        super().__init__()
+        self.setAutoDelete(False)
+        self.request_id = int(request_id)
+        self.signals = AsyncQuerySignals()
+        self._fn = fn
+
+    @Slot()
+    def run(self) -> None:
+        try:
+            data = self._fn()
+            with contextlib.suppress(RuntimeError):
+                self.signals.loaded.emit(self.request_id, data)
+        except Exception as exc:
+            logger.debug("Async query #%d failed: %s", self.request_id, exc)
+            with contextlib.suppress(RuntimeError):
+                self.signals.failed.emit(self.request_id, str(exc))
+        finally:
+            with contextlib.suppress(RuntimeError):
+                self.signals.finished.emit(self)
 
 
 class QtLogBridge(QObject):

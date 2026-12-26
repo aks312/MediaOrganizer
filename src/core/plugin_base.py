@@ -34,6 +34,11 @@ class FileRecord:
     blake3_hash: str | None = None
     hash_stage: int = 0
     pair_group_id: str | None = None
+    device_platform: str = ""
+    capture_app: str = ""
+    source_missing: bool = False
+    is_downloaded_video: bool = False
+    is_social_media: bool = False
 
 
 @dataclass(slots=True, frozen=True)
@@ -59,6 +64,10 @@ class MetadataRecord:
     camera_model: str | None = None
     normalized_device: str | None = None
     device_source: str = "none"
+    device_platform: str = "Other"
+    capture_app: str = ""
+    is_downloaded_video: bool = False
+    is_social_media: bool = False
     width: int | None = None
     height: int | None = None
     duration_sec: float | None = None
@@ -112,6 +121,7 @@ class ExportContext:
     naming_template: str
     split_screenshots: bool = True
     split_videos: bool = False
+    group_by_platform: bool = False
     pair_stem_map: dict[str, str] = field(default_factory=dict)
     max_path_length: int = 255
     max_filename_length: int = 120

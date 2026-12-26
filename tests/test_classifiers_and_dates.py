@@ -94,8 +94,11 @@ def test_device_normalization(make: str | None, model: str | None, expected: str
 
 
 def test_device_folder_fallback_and_apps() -> None:
+    from src.plugins.media.device_detector import detect_device_ex
+
     assert detect_device(r"D:\Photos\Pixel 8 Pro\IMG_1.jpg", {}, {})[2:] == ("Google Pixel 8 Pro", "folder_hint")
-    assert detect_device(r"D:\Media\WhatsApp Images\IMG-1.jpg", {}, {})[2:] == ("WhatsApp", "folder_hint")
+    wa = detect_device_ex(r"D:\Media\WhatsApp Images\IMG-1.jpg", {}, {})
+    assert wa.normalized_device == "Unknown" and wa.capture_app == "WhatsApp" and wa.device_source == "app_only"
     assert detect_device(r"D:\Misc\photo.jpg", {}, {})[2:] == ("Unknown", "none")
 
 

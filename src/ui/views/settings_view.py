@@ -40,6 +40,8 @@ class SettingsView(QWidget):
         db: DatabaseManager | None = None,
         is_job_running: Callable[[], bool] | None = None,
         on_data_reset: Callable[[bool], None] | None = None,
+        profile_name: str = "",
+        on_manage_profiles: Callable[[], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -51,6 +53,8 @@ class SettingsView(QWidget):
         self._db = db
         self._is_job_running = is_job_running or (lambda: False)
         self._on_data_reset = on_data_reset
+        self._profile_name = profile_name
+        self._on_manage_profiles = on_manage_profiles
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 20, 24, 20)
@@ -87,6 +91,26 @@ class SettingsView(QWidget):
         self._shot_spin.setValue(self._config.screenshot_threshold)
         self._shot_spin.setToolTip("Minimum confidence score (0.10–1.00) before automatically tagging an image as a screenshot.")
         gen_form.addRow("Screenshot score threshold:", self._shot_spin)
+
+        self._presets_chk = QCheckBox("Detect Lightroom/Photoshop presets && editing assets as junk")
+        self._presets_chk.setChecked(self._config.detect_editing_presets)
+        self._presets_chk.setToolTip(
+            "Flags .dng presets (protecting real camera RAWs with Make/Model/Exposure/ISO), .psd, .cube, "
+            ".lrtemplate, and images in explicit preset/asset folders as junk."
+        )
+        gen_form.addRow("", self._presets_chk)
+
+        prof_row = QHBoxLayout()
+        self._profile_lbl = QLabel(self._profile_name or "Default (My Media)")
+        prof_row.addWidget(self._profile_lbl, 1)
+        if self._on_manage_profiles is not None:
+            manage_btn = QPushButton("Manage Profiles...")
+            manage_btn.setToolTip(
+                "Create, rename, switch, or safely delete isolated MediaVault library profiles."
+            )
+            manage_btn.clicked.connect(self._on_manage_profiles)
+            prof_row.addWidget(manage_btn)
+        gen_form.addRow("Active Profile:", prof_row)
 
         self._db_lbl = QLabel(str(self._config.db_path))
         gen_form.addRow("Active SQLite DB:", self._db_lbl)
@@ -174,6 +198,10 @@ class SettingsView(QWidget):
         )
         if file_path:
             target.setText(file_path)
+
+    def set_profile_name(self, name: str) -> None:
+        self._profile_name = name
+        self._profile_lbl.setText(name or "Default (My Media)")
 
     def refresh(self) -> None:
         tools = self._plugin.get_tool_status()
@@ -306,6 +334,7 @@ class SettingsView(QWidget):
         self._config.worker_threads = self._workers_spin.value()
         self._config.phash_threshold = self._phash_spin.value()
         self._config.screenshot_threshold = self._shot_spin.value()
+        self._config.detect_editing_presets = self._presets_chk.isChecked()
         self._config.exiftool_path = self._exif_edit.text().strip()
         self._config.ffprobe_path = self._ffp_edit.text().strip()
         self._config.ffmpeg_path = self._ffm_edit.text().strip()
@@ -316,6 +345,7 @@ class SettingsView(QWidget):
             ffprobe_override=self._config.ffprobe_path,
             ffmpeg_override=self._config.ffmpeg_path,
             screenshot_threshold=self._config.screenshot_threshold,
+            detect_editing_presets=self._config.detect_editing_presets,
         )
         self._on_theme_changed(self._config.theme)
         self.refresh()

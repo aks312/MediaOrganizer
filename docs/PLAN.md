@@ -11,8 +11,8 @@ This document tracks the phased implementation roadmap for **MediaVault** — a 
 | 2 | Domain-Agnostic Core Engine (`src/core/`) | Completed | WAL DB, resumable scanner, 2-stage BLAKE3 hasher, safe atomic exporter, Win32 SetFileTime, keyring config, plugin ABCs |
 | 3 | Media Domain Plugin (`src/plugins/media/`) | Completed | Formats/Live Photos, junk filter, persistent ExifTool + ffprobe + Pillow fallback, date/device/screenshot, pHash, strategies, optional Gemini enricher |
 | 4 | PySide6 Desktop GUI (`src/ui/`) | Completed | Light/Dark theme, 8 sidebar views, `QThreadPool` workers, pause/cancel, preview inspector, live logs |
-| 5 | Test Suite & Verification (`tests/`) | Completed | 91/91 pytest tests passing (incl. smart AI skip, media-type breakdown excluding errors, `Sample File` join fix, Review & Apply AI suggestions + `ai_similar` tab, real ExifTool Windows Explorer `XPTitle`/`XPComment`/`XPKeywords`/`IPTC:Keywords` + untouched `ExifIFD:DateTimeOriginal` & Win32 timestamps, muted disabled Cancel QSS, tooltips on every button/checkbox); `ruff check src tests` clean |
-| 6 | Windows Packaging & Deployment | Verified (`MediaVault.exe`, v5) | Clean `build.bat` run built `dist\MediaVault\MediaVault.exe` + `release\MediaVault-portable-win64.zip` (`1,503 files, 192.3 MiB`); `--self-test` exits 0 with `schema_version: 5`, `status: "ok"`, and bundled `exiftool.exe`, `ffprobe.exe`, `ffmpeg.exe` |
+| 5 | Test Suite & Verification (`tests/`) | Completed | 115/115 pytest tests passing (incl. 5-layer device engine & app blocklist, `device_aliases` merge + FTS5 + persistence, metadata-only AI device resolver, `bucket_device_year_month` + `group_by_platform`, safe in-place destination rearranger w/ sidecar move/swap/collision/Win32 timestamps, permanent dedup after archiving & deleting Source A, v4/v5/v6→v7 non-destructive migrations, and Devices tab async UI); `ruff check src tests` clean |
+| 6 | Windows Packaging & Deployment | Verified (`MediaVault.exe`, v7) | Clean `build.bat` run built `dist\MediaVault\MediaVault.exe` + `release\MediaVault-portable-win64.zip` (`1,505 files, 192.5 MiB`); `--self-test` exits 0 with `schema_version: 7`, `fts5_ok: true`, `status: "ok"`, `icon_ok: true`, `send2trash: true`, and bundled `exiftool.exe`, `ffprobe.exe`, `ffmpeg.exe` |
 
 ---
 
@@ -159,3 +159,11 @@ This document tracks the phased implementation roadmap for **MediaVault** — a 
 
 **Verification:**
 - Review `mediavault.spec`, `build.bat`, and `installer.iss`; run PyInstaller build check on this machine if prerequisites permit (document clearly if `exiftool.exe` or Inno Setup `ISCC.exe` need to be installed by the user).
+
+---
+
+## Completed Iterations Status
+- **Iterations 001–008:** Complete through SQLite schema v7 (5-layer device engine + `Devices` tab, 13 folder presets + platform grouping, atomic in-place destination rearranger, permanent dedup memory).
+- **Iteration 009 (Schema v8 — Complete):** Deep video QuickTime/ffprobe device parsing, `Downloaded_Videos/` routing, fallback ancestor + folder/subtree consensus inference, Lightroom/Photoshop `.dng` preset & editing-asset junk detection, unified `Sync & Rearrange Destination` (atomic move/rename + Recycle Bin newly-marked junk), per-source custom destinations with independent BLAKE3 dedup, `Export target` + `Destination` filters, and `Devices`/`Export` UI polish.
+- **Iteration 010 (Zero Schema Changes — Complete):** Isolated instances via `--data-dir`, `--name`, and automatic `portable.flag` mode (`<app_dir>/data/`), sidebar profile badge & window title indicator, shared Credential Manager keyring, and `--self-test` instance fields.
+- **Iteration 010b (Zero Schema Changes — Active Verification):** Safe in-app Profile Switcher (`src/core/profiles.py` `ProfileManager`, `AppSessionController` crash-proof `MainWindow` swap, sidebar `Active Library` selector + accent border for non-default profiles, themed `ManageProfilesDialog`, Settings `Active Profile` + `Manage Profiles...`, `--profile` CLI flag, and Recycle-Bin-safe deletion blocking `default`/active).

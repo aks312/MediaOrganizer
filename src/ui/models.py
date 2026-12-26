@@ -46,6 +46,7 @@ class CatalogTableModel(QAbstractTableModel):
         "Resolution",
         "Screenshot",
         "AI Tags / Caption",
+        "Junk Reason",
     )
 
     def __init__(self, rows: list[dict[str, Any]] | None = None) -> None:
@@ -117,12 +118,18 @@ class CatalogTableModel(QAbstractTableModel):
                 if tags:
                     return f"{', '.join(tags[:4])} — {cap}" if cap else ", ".join(tags[:4])
                 return cap
+            if col == 11:
+                if row.get("is_junk"):
+                    return str(row.get("junk_reason") or "junk")
+                return ""
 
         if role == Qt.ItemDataRole.ForegroundRole:
             if col == 2 and int(row.get("copy_count") or 1) > 1:
                 return QColor("#2563EB")
             if col == 9 and row.get("is_screenshot"):
                 return QColor("#D97706")
+            if col == 11 and row.get("is_junk"):
+                return QColor("#DC2626")
             if col == 5 and row.get("date_confidence") == "low":
                 return QColor("#D97706")
             if col == 5 and row.get("date_confidence") == "high":
@@ -171,6 +178,8 @@ class ExportPlanTableModel(QAbstractTableModel):
 
         if role == Qt.ItemDataRole.DisplayRole:
             if col == 0:
+                if item.collision_action in {"MOVE", "RENAME", "RECYCLE JUNK", "UNCHANGED"}:
+                    return item.collision_action
                 return item.collision_action.replace("_", " ").title()
             if col == 1:
                 return item.source_path
@@ -189,10 +198,12 @@ class ExportPlanTableModel(QAbstractTableModel):
 
         if role == Qt.ItemDataRole.ForegroundRole:
             if col == 0:
-                if item.collision_action == "copy":
-                    return QColor("#059669")
-                if item.collision_action == "rename_suffix":
+                if item.collision_action in {"copy", "MOVE"}:
+                    return QColor("#059669") if item.collision_action == "copy" else QColor("#2563EB")
+                if item.collision_action in {"rename_suffix", "RENAME"}:
                     return QColor("#D97706")
+                if item.collision_action == "RECYCLE JUNK":
+                    return QColor("#DC2626")
                 return QColor("#64748B")
             if col == 4 and (item.path_warning or item.truncated):
                 return QColor("#DC2626")

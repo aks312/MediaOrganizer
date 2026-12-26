@@ -70,7 +70,7 @@ class MediaScanner:
         ignore_patterns: list[str] | None = None,
         include_hidden: bool = False,
         skip_cloud_placeholders: bool = True,
-        batch_size: int = 200,
+        batch_size: int = 250,
     ) -> None:
         self._db = db
         self._classifier = classifier
@@ -103,7 +103,7 @@ class MediaScanner:
 
         try:
             for folder in source_folders:
-                if not folder.get("enabled", 1):
+                if folder.get("is_archived", 0) or not folder.get("enabled", 1):
                     continue
                 folder_id = int(folder["id"])  # type: ignore[arg-type]
                 root_display = to_display_path(str(folder["path"]))
@@ -111,9 +111,21 @@ class MediaScanner:
                 root_path = Path(root_display)
 
                 if not root_path.exists():
-                    logger.warning("Source folder does not exist or is offline: %s", root_display)
+                    logger.warning(
+                        "Source folder offline/deleted — keeping existing catalog & dedup records intact: %s",
+                        root_display,
+                    )
+                    self._db.mark_source_missing(folder_id, True)
+                    self._db.record_scan_error(
+                        session_id,
+                        root_display,
+                        "source_offline",
+                        "Source folder offline/deleted — keeping existing catalog & dedup records intact.",
+                    )
                     errors += 1
                     continue
+
+                self._db.mark_source_missing(folder_id, False)
 
                 existing = self._db.get_existing_file_signatures(folder_id) if resume else {}
                 batch: list[FileRecord] = []

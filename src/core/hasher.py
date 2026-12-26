@@ -8,6 +8,7 @@ Stage 2: Compute full streaming BLAKE3 hash (1 MiB chunks) only for partial-hash
 from __future__ import annotations
 
 import json
+import os
 import re
 import struct
 import threading
@@ -185,9 +186,13 @@ class TwoStageHasher:
                     dict(r)
                     for r in conn.execute(
                         """
-                        SELECT id, abs_path, file_size, mtime_ns, partial_hash, blake3_hash
-                        FROM files WHERE is_junk = 0 AND file_size > 0
-                        ORDER BY file_size ASC, id ASC
+                        SELECT f.id, f.abs_path, f.file_size, f.mtime_ns, f.partial_hash, f.blake3_hash,
+                               COALESCE(f.source_missing, 0) AS source_missing,
+                               COALESCE(sf.is_archived, 0) AS is_archived
+                        FROM files f
+                        LEFT JOIN source_folders sf ON sf.id = f.source_folder_id
+                        WHERE f.is_junk = 0 AND f.file_size > 0
+                        ORDER BY f.file_size ASC, f.id ASC
                         """
                     ).fetchall()
                 ]
@@ -223,6 +228,9 @@ class TwoStageHasher:
                 path = str(row["abs_path"])
 
                 if row.get("partial_hash"):
+                    continue
+                # Never fail or spam errors on archived/offline historical rows — keep their stored hashes!
+                if row.get("source_missing") or row.get("is_archived") or not os.path.exists(to_extended_path(path)):
                     continue
 
                 try:
@@ -292,6 +300,10 @@ class TwoStageHasher:
 
                 fid = int(row["id"])  # type: ignore[arg-type]
                 path = str(row["abs_path"])
+                if row.get("blake3_hash"):
+                    continue
+                if row.get("source_missing") or row.get("is_archived") or not os.path.exists(to_extended_path(path)):
+                    continue
                 try:
                     digest = compute_blake3_file(path, cancel_event=cancel_event)
                     row["blake3_hash"] = digest

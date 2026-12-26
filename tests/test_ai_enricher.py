@@ -319,3 +319,119 @@ def test_ai_stats_sample_file_skip_and_apply_suggestions(tmp_path: Path) -> None
         assert build_ai_suggestions(db).junk == []
     finally:
         db.close_all()
+
+
+def test_json_batch_autosplit_and_targeted_force_reanalyze_and_count_parity(tmp_path: Path) -> None:
+    import os
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    from src.core.config import AppConfig, SecretStore
+    from src.core.plugin_base import EnrichmentResult
+    from src.plugins.media.ai_enricher import get_pending_ai_suggestions
+    from src.ui.views.ai_view import AiEnrichView, AiSuggestionsDialog
+
+    app = QApplication.instance() or QApplication([])
+    db = DatabaseManager(tmp_path / "split.db")
+    try:
+        sid = db.add_source_folder(str(tmp_path / "src"))
+        sess = db.create_scan_session("media")
+        db.upsert_files_batch(
+            [
+                FileRecord(None, sid, str(tmp_path / "src" / f"s{i}.jpg"), f"s{i}.jpg", f"s{i}.jpg", ".jpg", "jpg", "photo", 1000 + i, 0, 0, 0)
+                for i in range(4)
+            ],
+            sess,
+        )
+        files = db.fetch_non_junk_files()
+        db.update_full_hashes([(f"hs_{i}", int(f.id)) for i, f in enumerate(files)])
+        db.upsert_metadata_batch(
+            [
+                (int(files[0].id), MetadataRecord(normalized_device="Unknown", is_screenshot=True)),
+                (int(files[1].id), MetadataRecord(normalized_device="Unknown", is_screenshot=False)),
+                (int(files[2].id), MetadataRecord(normalized_device="Unknown", is_screenshot=False)),
+                (int(files[3].id), MetadataRecord(normalized_device="Unknown", is_screenshot=False)),
+            ]
+        )
+
+        # Simulate batch of 4 returning truncated/malformed JSON; halves of 2 succeed!
+        sizes_seen: list[int] = []
+
+        class _SplittingModels:
+            def generate_content(self, contents, **_kwargs):
+                marker = "Metadata records JSON:\n"
+                raw_json = str(contents).split(marker, 1)[1]
+                items = json.loads(raw_json)
+                sizes_seen.append(len(items))
+                if len(items) > 2:
+                    return SimpleNamespace(text='[{"id": "hs_0", "trunc', candidates=[SimpleNamespace(finish_reason="STOP")])
+                out = [
+                    {
+                        "id": it["id"],
+                        "summary_caption": f"Cap for {it['id']}",
+                        "scene_category": "travel",
+                        "detected_event": "Goa Trip" if it["id"] == "hs_1" else "",
+                        "normalized_device_ai": "Samsung Galaxy S23",
+                        "is_screenshot_ai": it["id"] == "hs_0",
+                        # Even if AI mistakenly says screenshot hs_0 is junk, hard guard MUST ignore it!
+                        "is_junk_ai": it["id"] == "hs_0",
+                        "tags": ["goa"],
+                    }
+                    for it in items
+                ]
+                return SimpleNamespace(
+                    text=json.dumps(out),
+                    usage_metadata=SimpleNamespace(prompt_token_count=100, candidates_token_count=80),
+                    candidates=[SimpleNamespace(finish_reason="STOP")],
+                )
+
+        enr = GeminiEnricher(
+            db,
+            api_key="dummy",
+            batch_chunk_size=4,
+            client=SimpleNamespace(models=_SplittingModels()),
+            sleep_fn=lambda _s: None,
+        )
+        res = enr.run(max_items=10)
+        assert res.enriched_count == 4 and res.error_count == 0
+        assert sizes_seen == [4, 2, 2]
+
+        # Normal run skips all 4 already-enriched items
+        res_skip = enr.run(max_items=10)
+        assert res_skip.api_calls == 0 and res_skip.cached_skipped == 4
+
+        # Targeted force_reanalyze=True re-runs ONLY hs_2
+        res_force = enr.run(max_items=1, target_file_ids=[int(files[2].id)], force_reanalyze=True)
+        assert res_force.enriched_count == 1 and res_force.api_calls == 1
+
+        # Screenshot hard guard: hs_0 must NOT appear in junk suggestions!
+        bundle = get_pending_ai_suggestions(db)
+        assert bundle.junk == []
+
+        # Button count EXACTLY equals dialog rows + similar_groups count!
+        view = AiEnrichView(
+            db,
+            AppConfig(data_dir=str(tmp_path)),
+            SecretStore(service="MediaVaultParityTest"),
+            lambda *_a, **_k: None,
+            lambda: None,
+            lambda: None,
+            lambda: None,
+        )
+        view.wait_for_refresh()
+        dlg = AiSuggestionsDialog(bundle)
+        try:
+            assert f"({bundle.total_count:,})" in view._apply_btn.text()
+            assert dlg._table.rowCount() == len(bundle.actionable_rows)
+            assert dlg._table.rowCount() + len(bundle.similar_groups) == bundle.total_count
+        finally:
+            dlg.close()
+            view.wait_for_refresh()
+            view.close()
+            app.processEvents()
+
+        # Silence unused import warning if refactored later
+        assert EnrichmentResult("x", "m").blake3_hash == "x"
+    finally:
+        db.close_all()

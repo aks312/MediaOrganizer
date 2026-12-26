@@ -29,8 +29,8 @@ def test_main_window_all_views_smoke(tmp_path: Path) -> None:
 
     window = MainWindow(config=cfg, db=db, plugin=plugin, secrets=secrets)
     try:
-        assert window._stack.count() == 8
-        for idx in range(8):
+        assert window._stack.count() == 9
+        for idx in range(9):
             window._nav.setCurrentRow(idx)
             app.processEvents()
         window.apply_theme("dark")

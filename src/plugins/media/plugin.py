@@ -23,6 +23,12 @@ from .strategies import default_folder_strategies, default_naming_strategies
 class MediaFileClassifier(FileClassifier):
     """Photo, RAW, video, and junk classifier implementing core ``FileClassifier``."""
 
+    def __init__(self, *, detect_presets: bool = True) -> None:
+        self._detect_presets = detect_presets
+
+    def set_detect_presets(self, enabled: bool) -> None:
+        self._detect_presets = enabled
+
     def classify(
         self,
         path: Path,
@@ -36,6 +42,7 @@ class MediaFileClassifier(FileClassifier):
             file_size,
             is_hidden=is_hidden,
             is_system=is_system,
+            detect_presets=self._detect_presets,
         )
         supported, file_type, category = classify_extension(path.suffix)
         if is_junk:
@@ -68,12 +75,14 @@ class MediaDomainPlugin(DomainPlugin):
         ffprobe_override: str = "",
         ffmpeg_override: str = "",
         screenshot_threshold: float = 0.60,
+        detect_editing_presets: bool = True,
     ) -> None:
         self._exiftool_override = exiftool_override
         self._ffprobe_override = ffprobe_override
         self._ffmpeg_override = ffmpeg_override
         self._screenshot_threshold = screenshot_threshold
-        self._classifier = MediaFileClassifier()
+        self._detect_editing_presets = detect_editing_presets
+        self._classifier = MediaFileClassifier(detect_presets=detect_editing_presets)
         self._extractor = MediaMetadataExtractor(
             exiftool_override=exiftool_override,
             ffprobe_override=ffprobe_override,
@@ -112,6 +121,7 @@ class MediaDomainPlugin(DomainPlugin):
         ffprobe_override: str = "",
         ffmpeg_override: str = "",
         screenshot_threshold: float = 0.60,
+        detect_editing_presets: bool | None = None,
     ) -> None:
         """Close old persistent extractors and rebuild with updated binary paths."""
         self._extractor.close()
@@ -119,6 +129,9 @@ class MediaDomainPlugin(DomainPlugin):
         self._ffprobe_override = ffprobe_override
         self._ffmpeg_override = ffmpeg_override
         self._screenshot_threshold = screenshot_threshold
+        if detect_editing_presets is not None:
+            self._detect_editing_presets = detect_editing_presets
+            self._classifier.set_detect_presets(detect_editing_presets)
         self._extractor = MediaMetadataExtractor(
             exiftool_override=exiftool_override,
             ffprobe_override=ffprobe_override,

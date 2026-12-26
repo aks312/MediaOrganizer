@@ -150,6 +150,8 @@ class SafeExporter:
         skip_exact_duplicates: bool = True,
         split_screenshots: bool = True,
         split_videos: bool = False,
+        group_by_platform: bool = False,
+        source_folder_ids: list[int] | None = None,
         warn_path_length: int = 240,
         max_path_length: int = 255,
         max_filename_length: int = 120,
@@ -158,15 +160,28 @@ class SafeExporter:
         cancel_event: threading.Event | None = None,
         progress_cb: Callable[[ProgressSnapshot], None] | None = None,
     ) -> list[ExportPlanItem]:
-        """Build a deterministic export plan with cancel support and determinate progress."""
+        """Build a deterministic export plan with cancel support and determinate progress.
+
+        When ``source_folder_ids`` is given (per-source custom destination mode),
+        deduplication is scoped strictly to those source folders AND verified historical
+        exports inside ``destination_root`` so shared files can copy to separate targets.
+        """
         dest_root = Path(to_display_path(destination_root))
-        sources = [s["path"] for s in self._db.list_source_folders(enabled_only=True)]
-        validate_destination_root(dest_root, sources)
+        if source_folder_ids is not None:
+            active_sources = [
+                s["path"]
+                for s in self._db.list_source_folders(enabled_only=True)
+                if int(s["id"]) in set(source_folder_ids)
+            ]
+            validate_destination_root(dest_root, active_sources)
+        else:
+            sources = [s["path"] for s in self._db.list_source_folders(enabled_only=True)]
+            validate_destination_root(dest_root, sources)
 
         folder_strategy = self._plugin.get_folder_strategy(strategy_name)
         naming_strategy = self._plugin.get_naming_strategy("template")
 
-        files = self._db.fetch_non_junk_files()
+        files = self._db.fetch_non_junk_files(source_folder_ids=source_folder_ids)
         total_files = len(files)
         if progress_cb is not None:
             progress_cb(
@@ -180,9 +195,20 @@ class SafeExporter:
         if cancel_event is not None and cancel_event.is_set():
             raise JobCancelledError("Export planning cancelled.")
 
-        metadata_map = self._db.get_metadata_map([f.id for f in files if f.id is not None])
+        if skip_exact_duplicates:
+            if source_folder_ids is not None:
+                dup_skip_ids = _compute_local_dup_skip_ids(files)
+            else:
+                dup_skip_ids = self._db.get_exact_duplicate_skip_ids()
+            historical_exported = self._db.get_historical_exported_hashes(
+                destination_root=str(dest_root)
+            )
+        else:
+            dup_skip_ids = set()
+            historical_exported = {}
+        keeper_ids = [f.id for f in files if f.id is not None and f.id not in dup_skip_ids]
+        metadata_map = self._db.get_metadata_map(keeper_ids)
         enrichment_map = self._db.get_enrichment_map()
-        dup_skip_ids = self._db.get_exact_duplicate_skip_ids() if skip_exact_duplicates else set()
 
         pair_stem_map: dict[str, str] = {}
         context = ExportContext(
@@ -191,6 +217,7 @@ class SafeExporter:
             naming_template=naming_template,
             split_screenshots=split_screenshots,
             split_videos=split_videos,
+            group_by_platform=group_by_platform,
             pair_stem_map=pair_stem_map,
             max_path_length=max_path_length,
             max_filename_length=max_filename_length,
@@ -251,6 +278,36 @@ class SafeExporter:
                             current_path=record.abs_path,
                         )
                     )
+                continue
+
+            # Permanent cross-history dedup: skip files already verified-exported even if original source was deleted!
+            if record.blake3_hash and record.blake3_hash in historical_exported:
+                prior_dest = historical_exported[record.blake3_hash]
+                # Only treat as historical duplicate if this exact file_id wasn't the already-exported file itself
+                # whose source is still live (or mark skipped cleanly so we never re-copy duplicates from Source B).
+                plan.append(
+                    ExportPlanItem(
+                        file_id=fid,
+                        source_path=record.abs_path,
+                        destination_path="",
+                        source_size=record.file_size,
+                        source_hash=record.blake3_hash,
+                        collision_action="skip_duplicate",
+                        capture_date=meta.capture_date if meta else None,
+                        ctime_ns=record.ctime_ns,
+                        mtime_ns=record.mtime_ns,
+                        atime_ns=record.atime_ns,
+                        metadata=meta,
+                        enrichment=enrich,
+                        reason=f"Already Exported (Duplicate of Historical Archive: {prior_dest})",
+                    )
+                )
+                if persist_planned_paths and fid:
+                    planned_updates.append(("DUPLICATE_SKIP", "", fid))
+                continue
+
+            # Skip archived/offline historical rows when planning fresh exports.
+            if record.source_missing:
                 continue
 
             rel_folder = folder_strategy.compute_relative_folder(record, meta, context, enrich)
@@ -334,6 +391,75 @@ class SafeExporter:
                 )
             )
         return plan
+
+    def recalc_planned_paths_for_ids(
+        self,
+        file_ids: list[int],
+        destination_root: str | Path,
+        *,
+        strategy_name: str,
+        naming_template: str,
+        skip_exact_duplicates: bool = True,
+        split_screenshots: bool = True,
+        split_videos: bool = False,
+        group_by_platform: bool = False,
+        max_path_length: int = 255,
+        max_filename_length: int = 120,
+    ) -> int:
+        """Recalculate ``export_bucket`` and ``planned_export_path`` ONLY for specified file IDs.
+
+        Avoids triggering a full 42,000-row ``build_export_plan()`` after single/bulk edits or AI apply.
+        """
+        if not file_ids:
+            return 0
+        dest_root = Path(to_display_path(destination_root)) if str(destination_root).strip() else Path("Export")
+        records = self._db.fetch_files_by_ids(file_ids)
+        if not records:
+            return 0
+        folder_strategy = self._plugin.get_folder_strategy(strategy_name)
+        naming_strategy = self._plugin.get_naming_strategy("template")
+        metadata_map = self._db.get_metadata_map([r.id for r in records if r.id is not None])
+        enrichment_map = self._db.get_enrichment_map()
+        dup_skip_ids = self._db.get_exact_duplicate_skip_ids() if skip_exact_duplicates else set()
+        context = ExportContext(
+            destination_root=dest_root,
+            strategy_name=strategy_name,
+            naming_template=naming_template,
+            split_screenshots=split_screenshots,
+            split_videos=split_videos,
+            group_by_platform=group_by_platform,
+            pair_stem_map={},
+            max_path_length=max_path_length,
+            max_filename_length=max_filename_length,
+        )
+        updates: list[tuple[str, str, int]] = []
+        for record in records:
+            fid = record.id or 0
+            if not fid:
+                continue
+            if record.is_junk:
+                updates.append(("JUNK_EXCLUDED", "", fid))
+                continue
+            if fid in dup_skip_ids:
+                updates.append(("DUPLICATE_SKIP", "", fid))
+                continue
+            meta = metadata_map.get(fid)
+            enrich = enrichment_map.get(record.blake3_hash) if record.blake3_hash else None
+            rel_folder = folder_strategy.compute_relative_folder(record, meta, context, enrich)
+            safe_parts = [
+                sanitize_windows_name(p, fallback="misc")
+                for p in rel_folder.parts
+                if p not in ("", ".", "..", "/", "\\")
+            ]
+            bucket_label = "/".join(safe_parts) if safe_parts else "."
+            target_dir = dest_root.joinpath(*safe_parts) if safe_parts else dest_root
+            raw_name = naming_strategy.build_filename(record, meta, context, enrich)
+            final_name, _ = truncate_filename_to_budget(
+                target_dir, raw_name, max_total_len=max_path_length
+            )
+            updates.append((bucket_label, to_display_path(target_dir / final_name), fid))
+        self._db.update_planned_paths(updates)
+        return len(updates)
 
     def _resolve_collision(
         self,
@@ -755,6 +881,34 @@ def _emit_export_progress(
             eta_sec=eta_sec,
         )
     )
+
+
+def _compute_local_dup_skip_ids(files: list[object]) -> set[int]:
+    """Select exact BLAKE3 duplicate skip IDs strictly within a target's source slice."""
+    by_hash: dict[str, list[object]] = {}
+    for f in files:
+        h = getattr(f, "blake3_hash", None)
+        fid = getattr(f, "id", None)
+        if not h or fid is None:
+            continue
+        by_hash.setdefault(str(h), []).append(f)
+
+    skip_ids: set[int] = set()
+    for members in by_hash.values():
+        if len(members) <= 1:
+            continue
+        # Prefer keeper flagged is_primary, else shortest clean path, then lowest ID.
+        ordered = sorted(
+            members,
+            key=lambda m: (
+                0 if getattr(m, "is_primary", False) else 1,
+                len(str(getattr(m, "abs_path", ""))),
+                int(getattr(m, "id", 0) or 0),
+            ),
+        )
+        for dup in ordered[1:]:
+            skip_ids.add(int(getattr(dup, "id", 0) or 0))
+    return skip_ids
 
 
 def _safe_remove(path: Path) -> None:

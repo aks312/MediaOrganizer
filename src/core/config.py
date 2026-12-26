@@ -37,6 +37,7 @@ class AppConfig:
     ignore_patterns: list[str] = field(default_factory=lambda: list(DEFAULT_IGNORE_PATTERNS))
     include_hidden: bool = False
     skip_cloud_placeholders: bool = True
+    detect_editing_presets: bool = True
     phash_threshold: int = 6
     screenshot_threshold: float = 0.60
     exiftool_path: str = ""
@@ -44,7 +45,7 @@ class AppConfig:
     ffmpeg_path: str = ""
     gemini_model: str = "gemini-2.5-flash"
     ai_max_image_dim: int = 768
-    ai_batch_size: int = 30
+    ai_batch_size: int = 25
     default_folder_strategy: str = "hybrid_bucket"
     default_naming_template: str = "{screen}{device}_{date}_{orig}"
     default_destination: str = ""
@@ -62,6 +63,7 @@ class AppConfig:
     skip_exact_duplicates: bool = True
     split_screenshots: bool = True
     split_videos: bool = False
+    group_by_platform: bool = False
 
     @property
     def db_path(self) -> Path:

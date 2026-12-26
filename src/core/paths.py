@@ -36,6 +36,16 @@ def get_app_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
+def get_asset_path(rel_path: str) -> Path:
+    """Locate a bundled asset inside ``assets/`` (supports dev and PyInstaller ``_MEIPASS``)."""
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidate = Path(meipass) / "assets" / rel_path
+        if candidate.exists():
+            return candidate
+    return get_app_root() / "assets" / rel_path
+
+
 def get_default_data_dir() -> Path:
     """Return the default writable app data directory outside source folders."""
     if is_windows():
@@ -43,6 +53,64 @@ def get_default_data_dir() -> Path:
         if base:
             return Path(base) / "MediaVault"
     return Path.home() / ".mediavault"
+
+
+def detect_portable_mode(app_root: Path | None = None) -> tuple[bool, Path | None, str]:
+    """Detect ``portable.flag`` beside the executable (or project root in dev mode).
+
+    Returns:
+        Tuple ``(is_portable, portable_data_dir_or_none, flag_label)`` where ``flag_label``
+        is the first non-empty line inside ``portable.flag`` (if any).
+    """
+    root = app_root if app_root is not None else get_app_root()
+    flag_path = root / "portable.flag"
+    if not flag_path.is_file():
+        return False, None, ""
+    label = ""
+    try:
+        for line in flag_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            stripped = line.strip()
+            if stripped:
+                label = stripped
+                break
+    except OSError:
+        label = ""
+    return True, root / "data", label
+
+
+def resolve_instance_context(
+    data_dir_arg: str | None = None,
+    name_arg: str | None = None,
+    *,
+    app_root: Path | None = None,
+    create_dir: bool = False,
+) -> tuple[Path, bool, str]:
+    """Resolve effective ``(data_dir, portable_mode, instance_name)`` for this launch.
+
+    Precedence:
+        1. Explicit ``--data-dir`` CLI flag (overrides ``portable.flag`` and default).
+        2. Auto portable mode when ``portable.flag`` exists beside the executable/app root.
+        3. Default ``%LOCALAPPDATA%\\MediaVault`` (100% unchanged standard behavior).
+    """
+    explicit_name = (name_arg or "").strip()
+    explicit_dir = (data_dir_arg or "").strip()
+    if explicit_dir:
+        resolved = Path(explicit_dir).expanduser().resolve()
+        portable_mode = False
+        instance_name = explicit_name
+    else:
+        is_portable, portable_dir, flag_label = detect_portable_mode(app_root)
+        if is_portable and portable_dir is not None:
+            resolved = portable_dir.resolve()
+            portable_mode = True
+            instance_name = explicit_name or flag_label
+        else:
+            resolved = get_default_data_dir()
+            portable_mode = False
+            instance_name = explicit_name
+    if create_dir:
+        resolved.mkdir(parents=True, exist_ok=True)
+    return resolved, portable_mode, instance_name
 
 
 def resolve_binary(name: str, override: str | Path | None = None) -> Path | None:

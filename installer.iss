@@ -23,6 +23,7 @@ SolidCompression=yes
 WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+SetupIconFile=assets\mediavault.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 
 [Languages]
